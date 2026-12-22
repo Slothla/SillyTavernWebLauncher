@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Assemble a static, server-less SillyTavern.
+
+  python3 build.py --st /path/to/SillyTavern --out dist [--extension /path/to/ext ...]
+
+Needs: a SillyTavern checkout with `npm install` done, Python Playwright and a Chrome/Chromium binary.
+What it does:
+  1. starts the real server once on a throwaway data folder and records what a first run answers
+     (default settings, presets, the bundled library file) -> stweb-data/fixtures.json, lib.js
+  2. copies SillyTavern's public/ folder untouched, plus its default content (backgrounds, sample character)
+  3. adds index.html (bootstrap), sw.js (the stand-in server) and any extensions to pre-install
+"""
+import argparse, base64, json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def wait_http(url, seconds=90):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            time.sleep(1)
+    raise SystemExit('SillyTavern server did not come up: ' + url)
+
+
+def record(st, port, chrome):
+    from playwright.sync_api import sync_playwright
+    data = tempfile.mkdtemp(prefix='stweb-data-')
+    base = f'http://127.0.0.1:{port}'
+    server = subprocess.Popen(['node', 'server.js', '--port', str(port), '--browserLaunchEnabled', 'false', '--dataRoot', data],
+                              cwd=st, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        wait_http(base + '/')
+        lib = urllib.request.urlopen(base + '/lib.js', timeout=120).read()
+        har = os.path.join(data, 'boot.har')
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=chrome, headless=True, args=['--no-sandbox'])
+            ctx = browser.new_context(record_har_path=har, record_har_content='embed')
+            page = ctx.new_page()
+            page.goto(base + '/', wait_until='load')
+            page.wait_for_function("() => { const p = document.getElementById('preloader'); return !!window.$ && (!p || getComputedStyle(p).display === 'none'); }", timeout=90000)
+            time.sleep(3)
+            ok = page.locator('dialog[open] .popup-button-ok')
+            if ok.count():
+                ok.last.click()
+            time.sleep(5)
+            page.evaluate("""async () => {
+                const token = (await (await fetch('/csrf-token')).json()).token;
+                await fetch('/api/sprites/get?name=Seraphina', { headers: { 'X-CSRF-Token': token } });
+            }""")
+            time.sleep(1)
+            ctx.close(); browser.close()
+    finally:
+        os.killpg(server.pid, signal.SIGTERM)
+    fixtures = {}
+    for entry in json.load(open(har, encoding='utf-8'))['log']['entries']:
+        rq, rs = entry['request'], entry['response']
+        if not rq['url'].startswith(base):
+            continue
+        path = rq['url'][len(base):]
+        bare, _, query = path.partition('?')
+        if not (bare.startswith('/api/') or bare == '/version'):
+            continue
+        content = rs.get('content', {})
+        body = content.get('text', '')
+        if content.get('encoding') == 'base64':
+            body = base64.b64decode(body).decode('utf-8', 'replace')
+        item = {'s': rs['status'], 'ct': content.get('mimeType', ''), 'body': body}
+        key = rq['method'] + ' ' + bare
+        if key == 'POST /api/settings/get' and key in fixtures:
+            continue                                   # keep the pristine first-run answer
+        fixtures[key + '?' + query if query else key] = item
+    shutil.rmtree(data, ignore_errors=True)
+    return fixtures, lib
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--st', required=True)
+    ap.add_argument('--out', default='dist')
+    ap.add_argument('--port', type=int, default=8011)
+    ap.add_argument('--chrome', default=shutil.which('google-chrome') or shutil.which('chromium') or 'chromium')
+    ap.add_argument('--extension', action='append', default=[], help='folder of a SillyTavern UI extension to pre-install (repeatable)')
+    args = ap.parse_args()
+    st, out = Path(args.st).resolve(), Path(args.out).resolve()
+    fixtures, lib = record(str(st), args.port, args.chrome)
+    if out.exists():
+        shutil.rmtree(out)
+    shutil.copytree(st / 'public', out)
+    data = out / 'stweb-data'
+    (data / 'worlds').mkdir(parents=True)
+    (out / 'lib.js').write_bytes(lib)
+    shutil.move(out / 'index.html', data / 'st-index.html')
+    shutil.copy(HERE / 'src/index.html', out / 'index.html')
+    shutil.copy(HERE / 'src/sw.js', out / 'sw.js')
+    (data / 'fixtures.json').write_text(json.dumps(fixtures, ensure_ascii=False), encoding='utf-8')
+    content = st / 'default/content'
+    shutil.copytree(content / 'backgrounds', out / 'backgrounds')
+    (out / 'User Avatars').mkdir()
+    shutil.copy(content / 'user-default.png', out / 'User Avatars/user-default.png')
+    (out / 'characters').mkdir()
+    shutil.copy(content / 'default_Seraphina.png', out / 'characters/default_Seraphina.png')
+    shutil.copytree(content / 'Seraphina', out / 'characters/Seraphina')
+    shutil.copy(content / 'user.css', out / 'css/user.css')
+    shutil.copy(content / 'Eldoria.json', data / 'worlds/Eldoria.json')
+    names = []
+    for folder in args.extension:
+        src = Path(folder).resolve()
+        dest = out / 'scripts/extensions/third-party' / src.name
+        shutil.copytree(src, dest, ignore=shutil.ignore_patterns('.git', 'node_modules', '.github'))
+        names.append(src.name)
+    (data / 'extensions.json').write_text(json.dumps(names), encoding='utf-8')
+    (out / '.nojekyll').write_text('')
+    shutil.copy(st / 'LICENSE', out / 'LICENSE')
+    files = [p for p in out.rglob('*') if p.is_file()]
+    print(f'built {out}: {len(files)} files, {sum(p.stat().st_size for p in files) / 1048576:.1f} MB, '
+          f'{len(fixtures)} recorded answers, extensions: {names or "none"}')
+
+
+if __name__ == '__main__':
+    main()

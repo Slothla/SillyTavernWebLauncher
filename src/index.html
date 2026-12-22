@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SillyTavern · browser build</title>
+<style>body{background:#111;color:#ccc;font:16px/1.6 system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0}p{max-width:32em;padding:0 1em}</style>
+</head>
+<body>
+<p id="msg">正在准备本地环境…</p>
+<script>
+/* First visit only: install the worker that stands in for the server, then reload into SillyTavern. */
+(async () => {
+    const msg = document.getElementById('msg');
+    if (!('serviceWorker' in navigator)) {
+        msg.textContent = '这里用不了 Service Worker。请用 https 或 http://localhost 打开（不能直接双击文件），并且不要用无痕模式。';
+        return;
+    }
+    const registration = await navigator.serviceWorker.register('sw.js');
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+        const controlled = new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+        (registration.active || registration.waiting || registration.installing)?.postMessage('claim');
+        await Promise.race([controlled, new Promise(resolve => setTimeout(resolve, 4000))]);
+    }
+    if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
+    if (sessionStorage.getItem('stweb-boot') === '2') { msg.textContent = '没能接管页面。请普通刷新一次（不要用强制刷新）。'; return; }
+    sessionStorage.setItem('stweb-boot', String(Number(sessionStorage.getItem('stweb-boot') || 0) + 1));
+    location.reload();
+})().catch(error => { document.getElementById('msg').textContent = '启动失败：' + error; });
+</script>
+</body>
+</html>
