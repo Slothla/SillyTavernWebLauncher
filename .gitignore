@@ -1,0 +1,6 @@
+dist/
+SillyTavern/
+JS-Slash-Runner/
+__pycache__/
+*.har
+tests/*.png
