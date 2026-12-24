@@ -1,0 +1,8 @@
+// This file is only for Cloudflare's first deployment, which always reads the default branch.
+// The real site lives in the gh-pages branch (built by .github/workflows/build.yml), with its own wrangler.jsonc.
+// In Cloudflare: Settings > Build > Branch control > set the production branch to gh-pages.
+{
+  "name": "sillytavernweblauncher",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./cloudflare-placeholder" }
+}
