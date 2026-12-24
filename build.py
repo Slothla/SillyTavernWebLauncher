@@ -99,6 +99,8 @@ def main():
     shutil.move(out / 'index.html', data / 'st-index.html')
     shutil.copy(HERE / 'src/index.html', out / 'index.html')
     shutil.copy(HERE / 'src/sw.js', out / 'sw.js')
+    shutil.copy(HERE / 'src/sync-ui.js', data / 'sync-ui.js')
+    shutil.copy(HERE / 'src/worker.mjs', out / 'stweb-worker.mjs')
     (data / 'fixtures.json').write_text(json.dumps(fixtures, ensure_ascii=False), encoding='utf-8')
     content = st / 'default/content'
     shutil.copytree(content / 'backgrounds', out / 'backgrounds')
@@ -121,13 +123,18 @@ def main():
     # missing path with index.html. The worker relies on real 404s, so ship one.
     (out / '404.html').write_text('<!DOCTYPE html><meta charset="utf-8"><title>404</title><p>Not found. <a href="./">Back to the start page</a></p>', encoding='utf-8')
     shutil.copy(st / 'LICENSE', out / 'LICENSE')
-    # Lets Cloudflare (Workers Builds) deploy the published branch as plain static files:
-    # Git branch gh-pages, no build command, default deploy command. The name must match the Cloudflare project name.
+    # Lets Cloudflare (Workers Builds) deploy the published branch: Git branch gh-pages, no build command,
+    # default deploy command. The name must match the Cloudflare project name.
+    # The site is static files; the small Worker script only answers /cloud/* (cross-device sync, src/worker.mjs).
+    # The R2 binding names no bucket, so Cloudflare creates one for this Worker on the first deploy and keeps it.
+    # keep_vars: TEAM_DOMAIN and POLICY_AUD are typed into the dashboard and must survive every deploy.
     (out / 'wrangler.jsonc').write_text(json.dumps({
-        'name': args.cloudflare_name, 'compatibility_date': '2026-12-01',
-        'assets': {'directory': './', 'not_found_handling': '404-page', 'html_handling': 'auto-trailing-slash'},
+        'name': args.cloudflare_name, 'main': 'stweb-worker.mjs', 'compatibility_date': '2026-12-01', 'keep_vars': True,
+        'assets': {'directory': './', 'binding': 'ASSETS', 'not_found_handling': '404-page', 'html_handling': 'auto-trailing-slash',
+                   'run_worker_first': ['/cloud/*']},
+        'r2_buckets': [{'binding': 'BUCKET'}],
     }, indent=2) + '\n', encoding='utf-8')
-    (out / '.assetsignore').write_text('.git\n.wrangler\nwrangler.jsonc\n.assetsignore\n', encoding='utf-8')
+    (out / '.assetsignore').write_text('.git\n.wrangler\nwrangler.jsonc\n.assetsignore\nstweb-worker.mjs\n', encoding='utf-8')
     files = [p for p in out.rglob('*') if p.is_file()]
     print(f'built {out}: {len(files)} files, {sum(p.stat().st_size for p in files) / 1048576:.1f} MB, '
           f'{len(fixtures)} recorded answers, extensions: {names or "none"}')
