@@ -86,6 +86,7 @@ def main():
     ap.add_argument('--port', type=int, default=8011)
     ap.add_argument('--chrome', default=shutil.which('google-chrome') or shutil.which('chromium') or 'chromium')
     ap.add_argument('--extension', action='append', default=[], help='folder of a SillyTavern UI extension to pre-install (repeatable)')
+    ap.add_argument('--cloudflare-name', default='sillytavernweblauncher', help='project name written to wrangler.jsonc')
     args = ap.parse_args()
     st, out = Path(args.st).resolve(), Path(args.out).resolve()
     fixtures, lib = record(str(st), args.port, args.chrome)
@@ -120,6 +121,13 @@ def main():
     # missing path with index.html. The worker relies on real 404s, so ship one.
     (out / '404.html').write_text('<!DOCTYPE html><meta charset="utf-8"><title>404</title><p>Not found. <a href="./">Back to the start page</a></p>', encoding='utf-8')
     shutil.copy(st / 'LICENSE', out / 'LICENSE')
+    # Lets Cloudflare (Workers Builds) deploy the published branch as plain static files:
+    # Git branch gh-pages, no build command, default deploy command. The name must match the Cloudflare project name.
+    (out / 'wrangler.jsonc').write_text(json.dumps({
+        'name': args.cloudflare_name, 'compatibility_date': '2026-12-01',
+        'assets': {'directory': './', 'not_found_handling': '404-page', 'html_handling': 'auto-trailing-slash'},
+    }, indent=2) + '\n', encoding='utf-8')
+    (out / '.assetsignore').write_text('.git\n.wrangler\nwrangler.jsonc\n.assetsignore\n', encoding='utf-8')
     files = [p for p in out.rglob('*') if p.is_file()]
     print(f'built {out}: {len(files)} files, {sum(p.stat().st_size for p in files) / 1048576:.1f} MB, '
           f'{len(fixtures)} recorded answers, extensions: {names or "none"}')
