@@ -42,7 +42,7 @@ python3 build.py --st SillyTavern --out dist
 |---|---|
 | 本机 | `python3 -m http.server 8030 --bind 127.0.0.1 --directory dist`，打开 `http://127.0.0.1:8030/` |
 | GitHub Pages | 仓库 Settings → Pages → 来源选 `gh-pages` 分支。地址是 `用户名.github.io/仓库名/` |
-| Cloudflare | 新建应用连到这个仓库：项目名 `sillytavernweblauncher`（要和成品里 `wrangler.jsonc` 的 `name` 一致），Git 分支选 `gh-pages`，构建命令留空，部署命令保持 `npx wrangler deploy` |
+| Cloudflare | 新建应用连到这个仓库：项目名 `sillytavernweblauncher`（要和 `wrangler.jsonc` 的 `name` 一致），构建命令留空，部署命令保持 `npx wrangler deploy`，关掉预览构建。第一次部署出来的是占位页；之后到 Settings → Build → Branch control 把生产分支改成 `gh-pages`，下一次发布后就是正式站点 |
 
 换地址等于换了一个浏览器存储：在旧地址里导入的角色、聊天和 Key 不会出现在新地址。
 
