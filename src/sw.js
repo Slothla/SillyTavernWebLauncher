@@ -3,7 +3,7 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.2.0';
+const STWEB_VERSION = '0.3.0';
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
@@ -199,6 +199,7 @@ const OBJECT_PRESETS = { instruct: 'instruct', context: 'context', sysprompt: 's
 async function settingsResponse() {
     const base = await fixtureJson('POST /api/settings/get', { settings: '{}' }), saved = await kv.get('settings'), presets = await kv.get('presets', {}), removed = await kv.get('presetsRemoved', {});
     if (typeof saved === 'string') base.settings = saved;
+    else base.settings = firstRunSettings(base.settings);
     for (const [id, [listKey, namesKey]] of Object.entries(STRING_PRESETS)) {
         const map = new Map((base[namesKey] || []).map((name, i) => [name, base[listKey][i]]));
         for (const name of removed[id] || []) map.delete(name);
@@ -214,6 +215,16 @@ async function settingsResponse() {
     base.world_names = [...new Set([...(base.world_names || []), ...await keys('worlds')])].filter(name => !(removed.worlds || []).includes(name)).sort();
     base.enable_accounts = false;
     return base;
+}
+// What a brand-new user starts with. This build only speaks Chat Completion, so start there, on OpenRouter:
+// its address is built in and the user only has to supply a key (or press its Authorize button).
+function firstRunSettings(raw) {
+    try {
+        const settings = JSON.parse(raw);
+        settings.main_api = 'openai';
+        settings.oai_settings = { ...(settings.oai_settings || {}), chat_completion_source: 'openrouter' };
+        return JSON.stringify(settings);
+    } catch { return raw; }
 }
 async function savePreset(id, name, preset) {
     const presets = await kv.get('presets', {}), removed = await kv.get('presetsRemoved', {});
@@ -250,16 +261,32 @@ const SOURCES = {
     deepseek: { url: 'https://api.deepseek.com', key: 'api_key_deepseek' },
     custom: { url: null, key: 'api_key_custom' },
 };
+const OPENROUTER = 'https://openrouter.ai/api/v1';
+const LOCAL = ['127.0.0.1', 'localhost'].includes(self.location.hostname);
 const PASS_PARAMS = ['model', 'messages', 'temperature', 'top_p', 'max_tokens', 'max_completion_tokens', 'stream', 'presence_penalty', 'frequency_penalty', 'stop', 'logit_bias', 'seed', 'n', 'tools', 'tool_choice', 'response_format', 'reasoning_effort', 'logprobs', 'top_logprobs'];
 async function upstream(request) {
     const source = SOURCES[request.chat_completion_source];
     if (!source) return { error: `这个试做版只接了 OpenAI 兼容格式（custom / openai / openrouter / deepseek），暂不支持 ${request.chat_completion_source}` };
     let url = request.reverse_proxy || (request.chat_completion_source === 'custom' ? request.custom_url : source.url);
+    if (LOCAL) url = (await kv.get('devSourceUrls', {}))[request.chat_completion_source] || url;   // tests point a source at a mock
     if (!url) return { error: '没有填接口地址' };
     const key = request.reverse_proxy ? request.proxy_password : await secret(source.key);
-    return { url: url.replace(/\/+$/, ''), headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) } };
+    const extra = request.chat_completion_source === 'openrouter' ? { 'HTTP-Referer': self.location.origin + ROOT, 'X-Title': 'SillyTavern' } : {};
+    return { url: url.replace(/\/+$/, ''), headers: { 'Content-Type': 'application/json', ...extra, ...(key ? { Authorization: 'Bearer ' + key } : {}) } };
 }
 const corsHint = error => `浏览器直连接口失败：${error?.message || error}。多半是这个接口不允许网页跨域访问，换一个允许跨域的接口或中转。`;
+// Mirrors what SillyTavern's server adds for OpenRouter.
+function openRouterParams(request) {
+    const out = { plugins: request.enable_web_search ? [{ id: 'web' }] : [], reasoning: { exclude: !request.include_reasoning } };
+    if (request.middleout === 'on') out.transforms = ['middle-out']; else if (request.middleout === 'off') out.transforms = [];
+    if (request.logprobs > 0) { out.top_logprobs = request.logprobs; out.logprobs = true; }
+    for (const key of ['min_p', 'top_a', 'top_k', 'repetition_penalty', 'verbosity']) if (request[key] !== undefined && request[key] !== null && request[key] !== '') out[key] = request[key];
+    if (Array.isArray(request.provider) && request.provider.length) out.provider = { allow_fallbacks: request.allow_fallbacks ?? true, order: request.provider };
+    if (Array.isArray(request.quantizations) && request.quantizations.length) (out.provider ??= {}).quantizations = request.quantizations;
+    if (request.use_fallback) out.route = 'fallback';
+    if (request.reasoning_effort) out.reasoning.effort = request.reasoning_effort;
+    return out;
+}
 async function completionStatus(request) {
     const target = await upstream(request);
     if (target.error) return json({ error: true, message: target.error });
@@ -274,6 +301,7 @@ async function completionGenerate(request, signal) {
     if (target.error) return json({ error: { message: target.error } }, 400);
     const payload = {};
     for (const key of PASS_PARAMS) if (request[key] !== undefined && request[key] !== null && !(Array.isArray(request[key]) && !request[key].length)) payload[key] = request[key];
+    if (request.chat_completion_source === 'openrouter') { delete payload.reasoning_effort; delete payload.logprobs; Object.assign(payload, openRouterParams(request)); }
     try {
         const res = await fetch(target.url + '/chat/completions', { method: 'POST', headers: target.headers, body: JSON.stringify(payload), signal });
         return new Response(res.body, { status: res.status, headers: { 'Content-Type': res.headers.get('Content-Type') || 'application/json', 'Cache-Control': 'no-store' } });
@@ -401,6 +429,25 @@ const routes = {
     'POST /api/extensions/update': async () => json({ isUpToDate: true, shortCommitHash: 'stweb' }),
     'POST /api/extensions/delete': async () => json({ error: '预置扩展不能在这里删除。' }, 501),
 
+    'POST /api/openrouter/models/providers': async req => {
+        const res = await fetch(`${OPENROUTER}/models/${(await body(req)).model}/endpoints`).catch(() => null);
+        return json(res?.ok ? ((await res.json())?.data?.endpoints || []).map(e => e.provider_name) : []);
+    },
+    'POST /api/openrouter/models/multimodal': async () => {
+        const res = await fetch(`${OPENROUTER}/models`).catch(() => null), list = res?.ok ? (await res.json())?.data || [] : [];
+        return json(list.filter(m => m?.architecture?.input_modalities?.includes('image') && m?.architecture?.output_modalities?.includes('text')).map(m => m.id));
+    },
+    'POST /api/openrouter/models/embedding': async () => json([]),
+    'POST /api/openrouter/models/image': async () => json([]),
+    'POST /api/openrouter/credits': async () => {
+        const key = await secret('api_key_openrouter'); if (!key) return text('', 400);
+        const res = await fetch(`${OPENROUTER}/credits`, { headers: { Authorization: 'Bearer ' + key } }).catch(() => null);
+        return res?.ok ? json(await res.json()) : text('', 500);
+    },
+    'POST /stweb-data/dev-source': async req => {
+        if (!LOCAL) return text('', 404);
+        const b = await body(req), map = await kv.get('devSourceUrls', {}); map[b.source] = b.url; await kv.set('devSourceUrls', map); return json({ ok: true });
+    },
     'POST /api/backends/chat-completions/status': async req => completionStatus(await body(req)),
     'POST /api/backends/chat-completions/generate': async req => completionGenerate(await body(req), req.signal),
 };
@@ -447,10 +494,13 @@ self.addEventListener('fetch', event => {
     const passthrough = () => inRoot ? fetch(request) : Promise.resolve(Response.redirect(staticUrl(path) + url.search, 302));
     if (request.mode === 'navigate') {
         if (inRoot && (path === '/' || path === '/index.html')) respond(indexResponse());
+        // The server normally turns /callback/<source>?code=... into /?source=<source>&query=...; do the same.
+        const callback = inRoot && path.match(/^\/callback\/([a-z]+)$/);
+        if (callback) respond(Promise.resolve(Response.redirect(`${self.location.origin}${ROOT}?source=${callback[1]}&query=${encodeURIComponent(url.searchParams.toString())}`, 302)));
         return;
     }
     if (path === '/stweb-data/unhandled') return respond(Promise.resolve(json(unhandled)));
-    if (path === '/csrf-token' || path === '/version' || path.startsWith('/api/')) return respond(api(request, path, url.search));
+    if (path === '/csrf-token' || path === '/version' || path.startsWith('/api/') || path === '/stweb-data/dev-source') return respond(api(request, path, url.search));
     if (path === '/thumbnail') {
         const type = url.searchParams.get('type'), file = url.searchParams.get('file') || '';
         if (type === 'avatar') return respond(avatarResponse(file));

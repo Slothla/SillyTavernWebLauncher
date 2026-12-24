@@ -16,6 +16,8 @@ env:
   ST_REF: "1.20.1"                      # SillyTavern tag to build against
   HELPER_REPO: N0VI028/JS-Slash-Runner  # Tavern Helper, pre-installed in the published site
   HELPER_REF: f7c907d74ed82d496e92d3ab5d4ce2899df862a8  # 4.13.1
+  TEMPLATE_REPO: zonde306/ST-Prompt-Template  # EJS prompt templates, pre-installed too
+  TEMPLATE_REF: 49bc7edb87fa41f2283d5eec31c91a73ce9338dd  # 1.17.10.1
 
 jobs:
   build:
@@ -30,13 +32,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Fetch SillyTavern and Tavern Helper
+      - name: Fetch SillyTavern and the pre-installed extensions
         run: |
           git clone --depth 1 --branch "$ST_REF" https://github.com/SillyTavern/SillyTavern.git
           git init -q JS-Slash-Runner
           git -C JS-Slash-Runner remote add origin "https://github.com/$HELPER_REPO.git"
           git -C JS-Slash-Runner fetch -q --depth 1 origin "$HELPER_REF"
           git -C JS-Slash-Runner checkout -q FETCH_HEAD
+          git init -q ST-Prompt-Template
+          git -C ST-Prompt-Template remote add origin "https://github.com/$TEMPLATE_REPO.git"
+          git -C ST-Prompt-Template fetch -q --depth 1 origin "$TEMPLATE_REF"
+          git -C ST-Prompt-Template checkout -q FETCH_HEAD
 
       - name: Install dependencies
         run: |
@@ -44,7 +50,7 @@ jobs:
           pip install playwright
 
       - name: Build
-        run: python build.py --st SillyTavern --out dist --extension JS-Slash-Runner
+        run: python build.py --st SillyTavern --out dist --extension JS-Slash-Runner --extension ST-Prompt-Template
 
       - name: Smoke test at the site root and in a subfolder
         env:
@@ -57,6 +63,8 @@ jobs:
           sleep 2
           python tests/stflow.py http://127.0.0.1:8030 /tmp/root --check
           python tests/stflow.py http://127.0.0.1:8031/sub /tmp/sub --check
+          python tests/defaults.py http://127.0.0.1:8030
+          python tests/defaults.py http://127.0.0.1:8031/sub
 
       - name: Publish the built site to the gh-pages branch
         run: |
