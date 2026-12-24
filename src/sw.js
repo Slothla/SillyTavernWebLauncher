@@ -3,7 +3,7 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.3.1';
+const STWEB_VERSION = '0.3.2';
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
@@ -172,8 +172,9 @@ async function uniqueAvatar(name) {
 async function avatarResponse(file) {
     const record = await get('characters', file);
     if (record?.png) return new Response(record.png, { headers: { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' } });
+    // Some static hosts answer a missing file with their front page and status 200, so check the type too.
     const fallback = await fetch(staticUrl('characters/' + encodePath(file)));
-    return fallback.ok ? fallback : fetch(staticUrl('img/ai4.png'));
+    return fallback.ok && (fallback.headers.get('Content-Type') || '').startsWith('image/') ? fallback : fetch(staticUrl('img/ai4.png'));
 }
 function applyForm(card, form) {
     const d = card.data, value = k => form.get(k), has = k => form.has(k);
@@ -252,7 +253,7 @@ async function worldData(name) {
     const stored = await get('worlds', name);
     if (stored) return stored;
     const res = await fetch(staticUrl('stweb-data/worlds/' + encodeURIComponent(name) + '.json'));
-    return res.ok ? res.json() : { entries: {} };
+    try { return res.ok ? await res.json() : { entries: {} }; } catch { return { entries: {} }; }
 }
 
 // ---------- secrets ----------
