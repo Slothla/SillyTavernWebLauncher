@@ -55,6 +55,11 @@ Cloudflare 控制台里的 New deployment 按钮是手动上传文件，不是�
 3. **模型接口允许浏览器跨域**。不允许的接口会报"浏览器直连接口失败"。
 4. 浏览器要支持 Service Worker 和 IndexedDB，不能是无痕模式。强制刷新（Ctrl+Shift+R）会绕过 Service Worker，回到引导页，普通刷新即可恢复。
 
+## 比原版多出来的两点照顾
+
+- **新用户的默认值更宽**：回复长度上限 4096（原版 300），上下文 128000（原版 4095，酒馆会按所选模型自动收窄；预装的酒馆助手默认开着"最大化预设上下文长度"，会把它再开到最大）。原版的 300 会让先思考再回答的模型把额度全花在思考上，正文是空的。只影响第一次打开时的设置和内置的 Default 预设，已经保存过设置的浏览器不会被改。
+- **角色卡启动提示**：打开带脚本、楼层界面的大卡时，聊天出现之后还要加载一阵。这期间页面顶部会出现"角色卡启动中…"，安静下来后自动消失；普通卡不会出现。点一下可以提前关掉。
+
 ## 跨设备同步（只在 Cloudflare 部署下可用）
 
 站点自带一个很小的云端存储服务（`src/worker.mjs`，随站点一起部署，只应答 `/cloud/*`，数据放在 R2）。身份来自站点前面的 Cloudflare Access 邮箱验证：同一个邮箱在任何设备上登录，看到的是同一份数据；不同邮箱各有各的，互相看不到。GitHub Pages 上没有这个服务，同步自动关闭，其余功能不变。
@@ -74,9 +79,12 @@ Cloudflare 控制台里的 New deployment 按钮是手动上传文件，不是�
 
 开启步骤（站点主人做一次）：
 
-1. Cloudflare 后台 → Workers & Pages → 这个 Worker → **Access** 标签页 → Protect this Worker behind Access，范围选 All traffic，策略里放允许登录的人。旧界面在 Settings → Domains & Routes 里对 workers.dev 点 Enable Cloudflare Access。
-2. 打开站点，按提示登录。左下角魔棒菜单里的"云同步"会显示状态。如果显示"还差一步设置"，点开它，把里面给出的 `TEAM_DOMAIN` 和 `POLICY_AUD` 两个值填到 Worker 的 Settings → Variables and Secrets（类型 Text），再刷新。`wrangler.jsonc` 里有 `keep_vars`，之后的部署不会冲掉它们。
-3. 存储桶不用手动建：`wrangler.jsonc` 里的 R2 绑定没写桶名，第一次部署时 Cloudflare 会自动建一个并一直沿用。
+1. 想只放行指定邮箱，先建策略：Zero Trust → Access controls → Policies → Add a policy，Action 选 Allow，Include 的 Selector 选 Emails，填邮箱，保存。
+2. Cloudflare 后台 → Workers & Pages → 这个 Worker → **Security** 标签页（在标签栏右侧，要点小箭头才滚得出来）→ Enable access，Scope 选 All traffic，Authentication policy 选上一步的策略，Apply Access。
+3. 打开站点，按提示登录。左下角魔棒菜单里的"云同步"会显示状态。显示"还差一步设置"时点开它，把里面给出的 `TEAM_DOMAIN` 和 `POLICY_AUD` 两个值加到 Worker 的 Settings → Runtime variables and secrets（Add variable，不用勾 Secret，点 Add 2 variables and deploy），等半分钟再刷新。`wrangler.jsonc` 里有 `keep_vars`，之后的部署不会冲掉它们。
+4. 存储桶不用手动建：`wrangler.jsonc` 里的 R2 绑定没写桶名，第一次部署时 Cloudflare 会自动建一个并一直沿用。
+
+开启登录之前就打开过站点、之后一直没更新过的浏览器，首页可能只显示一行 `stweb: Failed to fetch`：那是旧版本不认识登录跳转。先打开一次 `站点地址/LICENSE` 完成登录，再回首页，它会自己更新。
 
 本地测试（不需要 Cloudflare 账号，用 `wrangler dev` 和一个冒充邮箱验证的小服务）：
 
@@ -113,7 +121,7 @@ python3 tests/synccheck.py http://127.0.0.1:8040 http://127.0.0.1:8041   # 多�
 - **扩展安装/更新**：浏览器里不能 git clone，扩展只能在构建时预置。
 - **依赖服务端的功能**全都没有：向量、网页搜索、翻译、TTS 中转、生图中转、Horde、分类器、数据备份、多用户。
 - **导出整站数据**还没做，只能逐个导出角色和聊天。没开跨设备同步时，清浏览器数据会全丢；开了同步，云端有一份。
-- **跨设备同步**只在本地用 `wrangler dev` 和冒充的邮箱验证测过，真实的 Cloudflare Access 和 R2 上的表现要以实际部署为准。同一个账号两台设备同时改设置、预设或同一张卡时，后保存的一方生效。
+- **跨设备同步**的自动测试跑在本地的 `wrangler dev` 和冒充的邮箱验证上；真实的 Cloudflare Access 和 R2 上只手动走通过一台设备的首次上传（2026-12-25），多设备还没在真实环境里验证。同一个账号两台设备同时改设置、预设或同一张卡时，后保存的一方生效。
 - **未在真实网络下验证的**：酒馆助手 iframe 里的 jQuery、Vue 是从 jsDelivr 加载的，测试环境屏蔽了这个域名，所以那部分没验证到；MVU 同理没测。
 - 只在 Chromium 上测过。
 

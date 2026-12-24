@@ -100,6 +100,7 @@ def main():
     shutil.copy(HERE / 'src/index.html', out / 'index.html')
     shutil.copy(HERE / 'src/sw.js', out / 'sw.js')
     shutil.copy(HERE / 'src/sync-ui.js', data / 'sync-ui.js')
+    shutil.copy(HERE / 'src/loading-ui.js', data / 'loading-ui.js')
     shutil.copy(HERE / 'src/worker.mjs', out / 'stweb-worker.mjs')
     (data / 'fixtures.json').write_text(json.dumps(fixtures, ensure_ascii=False), encoding='utf-8')
     content = st / 'default/content'

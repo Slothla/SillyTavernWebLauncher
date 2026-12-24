@@ -89,7 +89,7 @@ with sync_playwright() as p:
         await T.proxy('TestProxy', 'https://proxy.example.invalid/v1', 'pw-not-real-A'); await T.mark('A1');
     }""", CARD)
     st = settle(A)
-    check('A: everything uploaded', st['pending'] == 0 and st['state'] == 'ok', st)
+    check('A: everything uploaded, and the used space is known without asking the cloud again', st['pending'] == 0 and st['state'] == 'ok' and st['used'] > 1000, st)
     listing = A.evaluate("() => T.cloudList()")
     ids = sorted(i['id'] for i in listing['items'] if not i['deleted'])
     want = ['characters/Lina.png', 'charpng/Lina.png', 'chats/Lina/sync test', 'worlds/Sync Lore', 'files/User Avatars/sync-persona.png', 'kv/settings', 'kv/presets']

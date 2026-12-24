@@ -15,6 +15,12 @@ with sync_playwright() as p:
     time.sleep(3)
     out['main_api'] = page.evaluate("() => $('#main_api').val()")
     out['source'] = page.evaluate("() => $('#chat_completion_source').val()")
+    # roomier limits than SillyTavern's own 300 / 4095, in the settings and in the built-in Default preset
+    # (the pre-installed Tavern Helper raises the context further on its own, so only a lower bound is checked for it)
+    out['limits'] = page.evaluate("() => { const o = SillyTavern.getContext().chatCompletionSettings; return [Number(o.openai_max_tokens), Number(o.openai_max_context)]; }")
+    out['preset'] = page.evaluate("""async () => { const token = (await (await fetch('csrf-token')).json()).token;
+        const all = await (await fetch('api/settings/get', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token }, body: '{}' })).json();
+        const p = JSON.parse(all.openai_settings[all.openai_setting_names.indexOf('Default')]); return [p.openai_max_tokens, p.openai_max_context]; }""")
     page.evaluate("""async () => {
         const token = (await (await fetch('csrf-token')).json()).token, H = { 'Content-Type': 'application/json', 'X-CSRF-Token': token };
         await fetch('stweb-data/dev-source', { method: 'POST', headers: H, body: JSON.stringify({ source: 'openrouter', url: 'http://127.0.0.1:8020/v1' }) });
@@ -43,5 +49,5 @@ with sync_playwright() as p:
     b.close()
 last = json.load(urllib.request.urlopen('http://127.0.0.1:8020/_log'))[-1]
 out['title'], out['openrouter_fields'] = last.get('title'), [k for k in last.get('keys', []) if k in ('reasoning', 'plugins', 'provider', 'transforms')]
-ok = out['main_api'] == 'openai' and out['source'] == 'openrouter' and '莉娜' in out['reply'] and out['title'] == 'SillyTavern' and 'reasoning' in out['openrouter_fields'] and out['guard'] == ['openai', True, True, False]
+ok = out['main_api'] == 'openai' and out['source'] == 'openrouter' and '莉娜' in out['reply'] and out['title'] == 'SillyTavern' and 'reasoning' in out['openrouter_fields'] and out['guard'] == ['openai', True, True, False] and out['limits'][0] == 4096 and out['limits'][1] >= 128000 and out['preset'] == [4096, 128000]
 print(json.dumps(out, ensure_ascii=False)); print('CHECK', 'PASS' if ok else 'FAIL'); sys.exit(0 if ok else 1)
