@@ -144,8 +144,9 @@ async function write(request, env, root, id, key) {
     const onlyIf = head ? { etagMatches: head.etag } : new Headers({ 'If-None-Match': '*' });
     const stored = await env.BUCKET.put(key, removing ? '' : request.body, { onlyIf, httpMetadata: { contentType: 'application/octet-stream' }, customMetadata: custom });
     if (!stored) throw moved();
-    usageCache.set(root, { at: Date.now(), bytes: before - (head?.size || 0) + length });
-    return json(describe(stored, id));
+    const total = before - (head?.size || 0) + length;
+    usageCache.set(root, { at: Date.now(), bytes: total });
+    return json({ ...describe(stored, id), used: total });
 }
 
 async function api(request, env, ctx, url) {

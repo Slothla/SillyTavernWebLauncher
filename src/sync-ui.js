@@ -85,11 +85,11 @@
             body = '<p style="opacity:.8">角色卡、聊天、世界书、预设和设置会自动同步到登录同一个邮箱的其他设备。API Key 不会上传，每台设备各填一次。</p>';
             buttons = button('reload', '立即同步并刷新');
         } else if (s.state === 'need-config') {
-            body = '<p>邮箱验证已经开了，还差最后一步：到 Cloudflare 后台这个 Worker 的 Settings → Variables and Secrets，添加下面两个变量（类型选 Text），然后刷新本页。</p>'
+            body = '<p>邮箱验证已经开了，还差最后一步：到 Cloudflare 后台这个 Worker 的 Settings → Runtime variables and secrets，点 Add variable，把下面两个变量加进去（不用勾 Secret），点 Add 2 variables and deploy，等半分钟再刷新本页。</p>'
                 + `<p style="text-align:left;word-break:break-all"><b>TEAM_DOMAIN</b><br><code>${esc(s.hint?.TEAM_DOMAIN || '（没有读到，请到 Zero Trust 后台查看团队域名）')}</code><br><br><b>POLICY_AUD</b><br><code>${esc(s.hint?.POLICY_AUD || '（没有读到，请到 Access 应用里查看 AUD）')}</code></p>`;
             buttons = button('reload', '我填好了，刷新');
         } else if (s.state === 'no-login') {
-            body = '<p>这个站点还没有开启邮箱验证登录，所以数据只存在这台设备的浏览器里。</p><p style="opacity:.8">站点主人在 Cloudflare 后台给这个 Worker 开启 Access（邮箱验证）之后，这里就会开始同步。</p>';
+            body = '<p>这个站点还没有开启邮箱验证登录，所以数据只存在这台设备的浏览器里。</p><p style="opacity:.8">站点主人在 Cloudflare 后台这个 Worker 的 Security 标签页点 Enable access（范围选 All traffic）之后，这里就会开始同步。</p>';
         } else if (s.state === 'signin') {
             body = '<p>云同步的登录过期了。重新登录之后会接着同步，这台设备上没传完的改动不会丢。</p>';
             buttons = button('reload', '重新登录');

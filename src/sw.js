@@ -3,7 +3,7 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.4.0';
+const STWEB_VERSION = '0.4.1';
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
@@ -347,7 +347,11 @@ async function pushOne(id, meta, retry = true) {
             return tooLarge(data.length);
         }
     }
-    if (res.ok) { const now = await res.json(); return save(meta.gone ? { base: now.etag, hash: '', gone: true } : { base: now.etag, hash: packed.hash }); }
+    if (res.ok) {
+        const now = await res.json();
+        if (typeof now.used === 'number') { cloud.used = now.used; await kv.set('sync:used', now.used); }
+        return save(meta.gone ? { base: now.etag, hash: '', gone: true } : { base: now.etag, hash: packed.hash });
+    }
     if (res.status !== 412 || !retry) throw await cloudProblem(res, `「${key}」上传失败。`);
     // Another device changed this item after the version this copy was based on.
     const current = (await res.json().catch(() => ({}))).current;
@@ -381,7 +385,7 @@ async function runCycle({ pull = false, list = false, pulled = null }) {
         if (pull || list) {
             const res = await cloudFetch('list?since=' + (joined ? Math.max(0, await kv.get('sync:cursor', 0) - LIST_MARGIN) : 0));
             if (!res.ok) throw await cloudProblem(res, '读不到云端的清单。');
-            listing = await res.json(); cloud.used = listing.used;
+            listing = await res.json(); cloud.used = listing.used; await kv.set('sync:used', listing.used);
         }
         if (pull) { await adoptLocal(); await pullAll(listing.items); await kv.set('sync:cursor', listing.now); }
         pulled?.();
@@ -423,7 +427,7 @@ async function afterRequest(answer) {
 }
 async function syncStatus() {
     const pending = (await entries('sync')).filter(([, meta]) => meta.dirty && !meta.pristine).length;
-    return { ...cloud, account: cloud.account || await kv.get('sync:account', ''), joined: await kv.get('sync:joined', false), pending,
+    return { ...cloud, used: cloud.used || await kv.get('sync:used', 0), account: cloud.account || await kv.get('sync:account', ''), joined: await kv.get('sync:joined', false), pending,
         applied: await kv.get('sync:applied', 0), notes: await kv.get('sync:notes', []), booting: !!bootGate, version: STWEB_VERSION };
 }
 // The signed-in address differs from the one this device's data belongs to, and the user chose to carry on with it:
@@ -568,6 +572,7 @@ async function settingsResponse() {
     if (typeof saved === 'string') base.settings = saved;
     else base.settings = firstRunSettings(base.settings);
     base.settings = supportedApiOnly(base.settings);
+    roomierDefaultPreset(base);
     for (const [id, [listKey, namesKey]] of Object.entries(STRING_PRESETS)) {
         const map = new Map((base[namesKey] || []).map((name, i) => [name, base[listKey][i]]));
         for (const name of removed[id] || []) map.delete(name);
@@ -586,13 +591,28 @@ async function settingsResponse() {
 }
 // What a brand-new user starts with. This build only speaks Chat Completion, so start there, on OpenRouter:
 // its address is built in and the user only has to supply a key (or press its Authorize button).
+// SillyTavern's own defaults for reply length (300 tokens) and context (4095) date from much smaller models:
+// a model that thinks first spends the 300 on thinking and returns an empty reply. Start with roomier values;
+// SillyTavern itself lowers the context to what the selected model can take.
+const FIRST_RUN_REPLY = 4096, FIRST_RUN_CONTEXT = 128000;
 function firstRunSettings(raw) {
     try {
         const settings = JSON.parse(raw);
         settings.main_api = 'openai';
-        settings.oai_settings = { ...(settings.oai_settings || {}), chat_completion_source: 'openrouter' };
+        settings.oai_settings = { ...(settings.oai_settings || {}), chat_completion_source: 'openrouter', openai_max_tokens: FIRST_RUN_REPLY, openai_max_context: FIRST_RUN_CONTEXT };
         return JSON.stringify(settings);
     } catch { return raw; }
+}
+// The built-in "Default" preset carries the same two old values and would bring them back when picked again.
+function roomierDefaultPreset(base) {
+    const at = (base.openai_setting_names || []).indexOf('Default');
+    if (at < 0) return;
+    try {
+        const preset = JSON.parse(base.openai_settings[at]);
+        if (preset.openai_max_tokens === 300) preset.openai_max_tokens = FIRST_RUN_REPLY;
+        if (preset.openai_max_context === 4095) preset.openai_max_context = FIRST_RUN_CONTEXT;
+        base.openai_settings[at] = JSON.stringify(preset, null, 4);
+    } catch { /* leave it as recorded */ }
 }
 // Text Completion, Kobold, NovelAI and Horde all need the real server. If saved settings point at one of
 // them, open on Chat Completion instead of leaving the user on an API that can never connect here.
@@ -863,8 +883,9 @@ async function indexResponse() {
     const map = ROOT === '/' ? '' : `<script type="importmap">${JSON.stringify({ imports: { '/': ROOT, [ROOT]: ROOT } })}</script>${shim}`;
     // Grey out what this build cannot do, so nobody picks an API or a source that will not connect.
     const guard = `<script>document.addEventListener('DOMContentLoaded',()=>{const ok=${JSON.stringify(Object.keys(SOURCES))};for(const o of document.querySelectorAll('#main_api option'))if(o.value!=='openai')o.disabled=true;for(const o of document.querySelectorAll('#chat_completion_source option'))if(!ok.includes(o.value))o.disabled=true})</script>`;
-    const syncUi = `<script src="${ROOT}stweb-data/sync-ui.js" defer></script>`;   // progress, state and notices for cloud sync
-    return new Response(html.replace(/<base href="\/">/i, `<base href="${ROOT}">${map}${guard}${syncUi}`), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    // Two small page scripts of our own: cloud sync's progress and notices, and the "starting up" notice for big cards.
+    const extras = `<script src="${ROOT}stweb-data/sync-ui.js" defer></script><script src="${ROOT}stweb-data/loading-ui.js" defer></script>`;
+    return new Response(html.replace(/<base href="\/">/i, `<base href="${ROOT}">${map}${guard}${extras}`), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 }
 
 self.addEventListener('fetch', event => {
