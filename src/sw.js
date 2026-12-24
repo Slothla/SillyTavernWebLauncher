@@ -3,7 +3,7 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.3.2';
+const STWEB_VERSION = '0.4.0';
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
@@ -44,9 +44,9 @@ function merge(target, patch) {                                // lodash-style d
 let dbPromise = null;
 function db() {
     dbPromise ??= new Promise((resolve, reject) => {
-        const open = indexedDB.open('stweb', 1);
-        open.onupgradeneeded = () => { for (const name of ['kv', 'characters', 'chats', 'worlds', 'files']) open.result.createObjectStore(name); };
-        open.onsuccess = () => resolve(open.result);
+        const open = indexedDB.open('stweb', 2);                  // 2 added "sync": what the cloud knows about each item
+        open.onupgradeneeded = () => { for (const name of ['kv', 'characters', 'chats', 'worlds', 'files', 'sync']) if (!open.result.objectStoreNames.contains(name)) open.result.createObjectStore(name); };
+        open.onsuccess = () => { open.result.onversionchange = () => { open.result.close(); dbPromise = null; }; resolve(open.result); };
         open.onerror = () => reject(open.error);
     });
     return dbPromise;
@@ -61,8 +61,11 @@ async function tx(store, mode, run) {
     });
 }
 const get = (store, key) => tx(store, 'readonly', s => s.get(key));
-const put = (store, key, value) => tx(store, 'readwrite', s => s.put(value, key));
-const del = (store, key) => tx(store, 'readwrite', s => s.delete(key));
+const rawPut = (store, key, value) => tx(store, 'readwrite', s => s.put(value, key));
+const rawDel = (store, key) => tx(store, 'readwrite', s => s.delete(key));
+// Everything SillyTavern saves or deletes goes through these two, which also note the change for cloud sync.
+const put = async (store, key, value) => { const result = await rawPut(store, key, value); await touched(store, key, false); return result; };
+const del = async (store, key) => { const result = await rawDel(store, key); await touched(store, key, true); return result; };
 const keys = store => tx(store, 'readonly', s => s.getAllKeys());
 async function entries(store) {
     const d = await db();
@@ -73,6 +76,367 @@ async function entries(store) {
     });
 }
 const kv = { get: (k, fallback) => get('kv', k).then(v => v === undefined ? fallback : v), set: (k, v) => put('kv', k, v) };
+
+// ---------- cloud sync ----------
+// On the Cloudflare deployment the site comes with a small storage service at ROOT/cloud/ (src/worker.mjs), behind
+// an e-mail sign-in. Whatever SillyTavern saves here is also kept there, one object per card, chat, lorebook or
+// file, so a second device signed in with the same address sees the same data. The rules:
+//  - cloud -> device happens only while the page is starting, before SillyTavern has read anything;
+//  - device -> cloud happens a few seconds after each save, and only once this device has taken a full copy;
+//  - every upload names the version it was based on. If another device got there first, both chats are kept;
+//    for anything else this device wins and the cloud keeps the replaced version as a snapshot;
+//  - API keys (and anything that looks like one inside the settings) never leave the device.
+// On plain static hosting (GitHub Pages) there is no /cloud/ and all of this stays switched off.
+const SYNC_KV = new Set(['settings', 'presets', 'presetsRemoved']);
+const SYNC_KINDS = ['kv', 'characters', 'charpng', 'worlds', 'files', 'chats'];   // also the order changes are applied in
+const SECRETISH = /password|api[_-]?key|secret|^token$|[_-]token$/i;
+const PUSH_DELAY = 4000, BOOT_WAIT = 10 * 60 * 1000, LIST_MARGIN = 5 * 60 * 1000;
+const cloud = { state: 'unknown', account: '', signedIn: '', phase: '', done: 0, total: 0, news: 0, error: '', hint: null, last: 0, used: 0, quota: 0, maxObject: 0, probed: 0 };
+let cycleChain = Promise.resolve(), pushWanted = 0, bootGate = null, releaseGate = null;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+class CloudError extends Error { constructor(state, message) { super(message); this.state = state; } }
+const kindOf = id => id.slice(0, id.indexOf('/')), keyOf = id => id.slice(id.indexOf('/') + 1);
+const exists = (store, key) => tx(store, 'readonly', s => s.count(key)).then(n => n > 0);
+
+function syncIds(store, key) {
+    if (store === 'kv') return SYNC_KV.has(key) ? ['kv/' + key] : [];
+    if (store === 'characters') return ['characters/' + key, 'charpng/' + key];
+    return ['chats', 'worlds', 'files'].includes(store) ? [store + '/' + key] : [];
+}
+// Remembers that something changed on this device. "pristine" marks a default this device made up by itself:
+// it is uploaded only if the cloud turns out to have nothing under that name.
+async function touched(store, key, gone, pristine = false) {
+    const ids = syncIds(store, key);
+    for (const id of ids) {
+        const meta = await get('sync', id) || { base: null };
+        if (pristine) { if (meta.base || meta.dirty) continue; meta.pristine = true; }
+        else { meta.dirty = true; meta.mtime = Date.now(); delete meta.pristine; }
+        meta.gone = gone;
+        await rawPut('sync', id, meta);
+    }
+    if (ids.length && !pristine) pushWanted = Date.now();
+}
+async function note(textLine) {
+    const notes = await kv.get('sync:notes', []);
+    notes.push({ at: Date.now(), text: textLine });
+    await kv.set('sync:notes', notes.slice(-20));
+}
+
+// ----- what an item looks like on the wire -----
+function eachSecret(node, path, visit) {
+    if (Array.isArray(node)) node.forEach((v, i) => eachSecret(v, `${path}[${v && typeof v === 'object' && typeof v.name === 'string' ? 'name=' + v.name : i}]`, visit));
+    else if (node && typeof node === 'object') {
+        // The place a secret belongs to includes the name and address next to it: a password typed for one
+        // proxy is never put back beside another address that arrived from a different device.
+        const where = `@${typeof node.name === 'string' ? node.name : ''}|${[node.url, node.reverse_proxy].find(v => typeof v === 'string') ?? ''}`;
+        for (const [k, v] of Object.entries(node)) {
+            if (typeof v === 'string' && SECRETISH.test(k)) visit(node, k, `${path}.${k}${where}`);
+            else eachSecret(v, `${path}.${k}`, visit);
+        }
+    }
+}
+// The card's text is stored inside its picture as well; the cloud copy of the picture goes without it,
+// because the text travels separately and changes far more often.
+function stripCardChunks(bytes) {
+    let chunks;
+    try { chunks = pngChunks(bytes); } catch { return bytes; }
+    const keep = chunks.filter(c => !(c.type === 'tEXt' && /^(chara|ccv3)\0/i.test(String.fromCharCode(...c.data.subarray(0, 6)))));
+    if (keep.length === chunks.length || keep.at(-1)?.type !== 'IEND') return bytes;
+    const out = new Uint8Array(8 + keep.reduce((n, c) => n + 12 + c.data.length, 0)), view = new DataView(out.buffer);
+    out.set([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    let p = 8;
+    for (const c of keep) {
+        view.setUint32(p, c.data.length); const typeBytes = Uint8Array.from(c.type, ch => ch.charCodeAt(0));
+        out.set(typeBytes, p + 4); out.set(c.data, p + 8);
+        const crcInput = new Uint8Array(4 + c.data.length); crcInput.set(typeBytes); crcInput.set(c.data, 4);
+        view.setUint32(p + 8 + c.data.length, crc32(crcInput)); p += 12 + c.data.length;
+    }
+    return out;
+}
+const utf8 = value => new TextEncoder().encode(JSON.stringify(value));
+async function sha(bytes) { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).slice(0, 20)].map(b => b.toString(16).padStart(2, '0')).join(''); }
+async function squeeze(bytes, unzip) {
+    const stream = new Blob([bytes]).stream().pipeThrough(unzip ? new DecompressionStream('gzip') : new CompressionStream('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+const mimeOf = name => ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', json: 'application/json', txt: 'text/plain' })[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
+async function pack(id) {                                       // null: this device does not have it
+    const kind = kindOf(id), key = keyOf(id);
+    let bytes, gzip = true;
+    if (kind === 'kv') {
+        let value = await get('kv', key);
+        if (value === undefined) return null;
+        if (key === 'settings') { try { value = JSON.parse(value); eachSecret(value, '', (node, k) => { node[k] = ''; }); } catch { return null; } }
+        bytes = utf8(value);
+    } else if (kind === 'characters') {
+        const record = await get('characters', key);
+        if (!record) return null;
+        bytes = utf8({ card: record.card, added: record.added });
+    } else if (kind === 'charpng') {
+        const record = await get('characters', key);
+        if (!record?.png) return null;
+        bytes = stripCardChunks(new Uint8Array(await record.png.arrayBuffer())); gzip = false;
+    } else if (kind === 'files') {
+        const blob = await get('files', key);
+        if (!blob) return null;
+        bytes = new Uint8Array(await blob.arrayBuffer()); gzip = false;
+    } else {
+        const value = await get(kind, key);
+        if (value === undefined) return null;
+        bytes = utf8(value);
+    }
+    return { bytes, gzip, hash: await sha(bytes) };
+}
+async function unpack(id, bytes, enc) {
+    const kind = kindOf(id), key = keyOf(id);
+    if (enc === 'gzip') bytes = await squeeze(bytes, true);
+    const parsed = () => JSON.parse(new TextDecoder().decode(bytes));
+    if (kind === 'kv') {
+        let value = parsed();
+        if (key === 'settings') {                               // keys typed on this device stay where they are
+            const mine = new Map();
+            try { eachSecret(JSON.parse(await get('kv', 'settings')), '', (node, k, path) => mine.set(path, node[k])); } catch { /* nothing saved here yet */ }
+            eachSecret(value, '', (node, k, path) => { node[k] = mine.get(path) ?? ''; });
+            // SillyTavern keeps proxy passwords in a list and copies the selected one around; do the same here.
+            const chosen = value.selected_proxy, same = (value.proxies || []).find(p => p && p.name === chosen?.name && p.url === chosen?.url);
+            if (chosen && same?.password && !chosen.password) chosen.password = same.password;
+            value = JSON.stringify(value, null, 4);
+        }
+        await rawPut('kv', key, value);
+    } else if (kind === 'characters') {
+        const value = parsed(), old = await get('characters', key);
+        await rawPut('characters', key, { card: value.card, png: old?.png ?? null, added: value.added ?? Date.now() });
+    } else if (kind === 'charpng') {
+        const old = await get('characters', key);
+        if (old) await rawPut('characters', key, { ...old, png: new Blob([bytes], { type: 'image/png' }) });   // a picture without its card is of no use
+    } else if (kind === 'files') await rawPut('files', key, new Blob([bytes], { type: mimeOf(key) }));
+    else await rawPut(kind, key, parsed());
+}
+async function hasLocal(id) {
+    const kind = kindOf(id), key = keyOf(id);
+    if (kind === 'charpng') return !!(await get('characters', key))?.png;
+    return exists(kind, key);
+}
+async function dropLocal(id) {
+    const kind = kindOf(id), key = keyOf(id);
+    if (kind === 'charpng') { const old = await get('characters', key); if (old?.png) await rawPut('characters', key, { ...old, png: null }); }
+    else if (kind !== 'kv') await rawDel(kind, key);
+}
+async function keepChatCopy(key, row, label) {
+    const d = new Date(), stamp = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`;
+    let name = `${key} (${label} ${stamp})`;
+    for (let n = 2; await exists('chats', name); n++) name = `${key} (${label} ${stamp} ${n})`;
+    await rawPut('chats', name, row);
+    await touched('chats', name, false);
+    await note(`「${key.slice(key.indexOf('/') + 1)}」在两台设备上都改过，两份都留着，另一份叫「${name.slice(name.indexOf('/') + 1)}」。`);
+}
+
+// ----- talking to the cloud -----
+async function cloudFetch(path, init = {}) {
+    const headers = new Headers(init.headers || {});
+    if (cloud.account && path !== 'me') headers.set('X-Stweb-Account', cloud.account);
+    // Short questions get a short deadline so a dead connection cannot hold up the page; file transfers get longer.
+    const signal = AbortSignal.timeout(path.startsWith('o/') ? 10 * 60 * 1000 : 20000);
+    let res;
+    try { res = await fetch(staticUrl('cloud/' + path), { ...init, headers, signal, redirect: 'manual', cache: 'no-store', credentials: 'same-origin' }); }
+    catch { throw new CloudError('offline', '连不上云端，稍后会自动重试。'); }
+    // The sign-in in front of the site answers an expired session with a redirect to its own page.
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) throw new CloudError('signin', '登录过期了，需要重新登录。');
+    return res;
+}
+// Turns a refusal from the cloud into the state the user should see.
+async function cloudProblem(res, fallback) {
+    const data = await res.json().catch(() => ({}));
+    cloud.probed = 0;                                           // look again before the next round
+    if (res.status === 401) return new CloudError(['no-login', 'need-config', 'signin'].includes(data.reason) ? data.reason : 'signin', data.error || '需要重新登录。');
+    if (res.status === 403 && data.reason === 'account-changed') return new CloudError('mismatch', `这台设备上的数据属于 ${cloud.account}，现在登录的是 ${data.email}。`);
+    return new CloudError('error', data.error || fallback);
+}
+async function probe() {
+    if (cloud.state === 'off') return false;                    // plain static hosting: decided once per worker start
+    if (cloud.state === 'ok' && Date.now() - cloud.probed < 60000) return true;
+    const res = await cloudFetch('me');
+    if (!(res.headers.get('Content-Type') || '').includes('application/json')) { cloud.state = 'off'; return false; }
+    const data = await res.json();
+    if (!res.ok) {
+        cloud.state = ['no-login', 'need-config', 'signin', 'no-storage'].includes(data.reason) ? data.reason : 'error';
+        cloud.error = data.error || ''; cloud.hint = data.hint || null;
+        return false;
+    }
+    const mine = await kv.get('sync:account', '');
+    Object.assign(cloud, { signedIn: data.email, quota: data.quota, maxObject: data.maxObject, account: mine || data.email, hint: null });
+    if (!mine) await kv.set('sync:account', data.email);
+    else if (mine !== data.email) { cloud.state = 'mismatch'; cloud.error = `这台设备上的数据属于 ${mine}，现在登录的是 ${data.email}。`; return false; }
+    cloud.state = 'ok'; cloud.probed = Date.now();
+    return true;
+}
+// Things saved on this device before it started syncing. Their age is unknown or old, so on a clash the cloud wins.
+async function adoptLocal() {
+    const known = new Set(await keys('sync'));
+    const add = async (id, mtime) => { if (!known.has(id)) await rawPut('sync', id, { base: null, dirty: true, mtime: mtime || 0 }); };
+    for (const key of SYNC_KV) if (await exists('kv', key)) await add('kv/' + key, 0);
+    for (const key of await keys('characters')) {
+        if (known.has('characters/' + key)) continue;
+        const record = await get('characters', key);
+        await add('characters/' + key, record.added);
+        if (record.png) await add('charpng/' + key, record.added);
+    }
+    for (const store of ['worlds', 'files']) for (const key of await keys(store)) await add(store + '/' + key, 0);
+    for (const key of await keys('chats')) if (!known.has('chats/' + key)) await add('chats/' + key, (await get('chats', key))?.updated);
+}
+async function pullOne(item, meta) {
+    const id = item.id, kind = kindOf(id), key = keyOf(id);
+    if (!SYNC_KINDS.includes(kind) || (kind === 'kv' && !SYNC_KV.has(key))) return false;        // from a newer version of this site
+    const here = await hasLocal(id), mine = meta.dirty && !meta.pristine && !meta.gone;
+    const done = async (next, applied) => { await rawPut('sync', id, next); return applied; };
+    if (item.deleted) {
+        if (here && mine) return done({ ...meta, base: item.etag }, false);                       // edited here after it was deleted elsewhere: it goes back up
+        if (here) await dropLocal(id);
+        return done({ base: item.etag, hash: '', gone: true }, here);
+    }
+    const download = async () => {
+        const res = await cloudFetch('o/' + encodePath(id));
+        if (!res.ok) throw await cloudProblem(res, `从云端取「${key}」失败。`);
+        return { bytes: new Uint8Array(await res.arrayBuffer()), enc: res.headers.get('X-Stweb-Enc'), etag: res.headers.get('X-Stweb-Etag') || item.etag, hash: res.headers.get('X-Stweb-Hash') || item.hash };
+    };
+    if (here && mine) {                                                                            // changed on both sides
+        if ((await pack(id))?.hash === item.hash) return done({ base: item.etag, hash: item.hash }, false);
+        if (kind === 'chats') await keepChatCopy(key, await get('chats', key), '本机副本');
+        else if (id === 'kv/presets' || id === 'kv/presetsRemoved') {                              // lists of named things: keep the union
+            const got = await download(), theirs = JSON.parse(new TextDecoder().decode(got.enc === 'gzip' ? await squeeze(got.bytes, true) : got.bytes));
+            const merged = await get('kv', key) || {};
+            for (const [group, value] of Object.entries(theirs || {})) merged[group] = Array.isArray(value) ? [...new Set([...(merged[group] || []), ...value])] : { ...(merged[group] || {}), ...value };
+            await rawPut('kv', key, merged);
+            return done({ base: got.etag, hash: got.hash, dirty: true, mtime: Date.now() }, true);
+        } else if ((meta.mtime || 0) > item.uploaded) return done({ ...meta, base: item.etag, snapshot: true }, false);   // this device's copy is the newer one
+    }
+    const got = await download();
+    await unpack(id, got.bytes, got.enc);
+    return done({ base: got.etag, hash: got.hash }, true);
+}
+async function pullAll(items) {
+    const work = [];
+    for (const item of items) { const meta = await get('sync', item.id); if (meta?.base !== item.etag) work.push([item, meta || { base: null }]); }
+    work.sort((a, b) => SYNC_KINDS.indexOf(kindOf(a[0].id)) - SYNC_KINDS.indexOf(kindOf(b[0].id)));
+    Object.assign(cloud, { phase: 'pull', total: work.length, done: 0 });
+    let applied = 0;
+    for (const [item, meta] of work) { if (await pullOne(item, meta)) applied++; cloud.done++; }
+    for (const [id, meta] of await entries('sync')) if (meta.pristine && !meta.base) await rawPut('sync', id, { base: null, dirty: true, mtime: 0, gone: meta.gone });
+    if (applied) await kv.set('sync:applied', (await kv.get('sync:applied', 0)) + applied);
+    await kv.set('sync:joined', true);
+}
+async function pushOne(id, meta, retry = true) {
+    const path = 'o/' + encodePath(id), key = keyOf(id), base = meta.base || 'new';
+    // If the item was saved again while this upload was under way, it stays marked for another round.
+    const save = async next => { const latest = await get('sync', id); return rawPut('sync', id, latest && latest.mtime !== meta.mtime ? { ...next, dirty: true, mtime: latest.mtime, gone: latest.gone } : next); };
+    const tooLarge = async size => { await note(`「${key}」有 ${(size / 1048576).toFixed(1)} MB，超过云端单个文件的上限，只留在这台设备上。`); return save({ ...meta, dirty: false }); };
+    let res, packed = null;
+    if (meta.gone) res = await cloudFetch(path, { method: 'DELETE', headers: { 'X-Stweb-Base': base } });
+    else {
+        packed = await pack(id);
+        if (!packed) return save({ ...meta, dirty: false });
+        if (packed.hash === meta.hash && meta.base && !meta.snapshot) return save({ base: meta.base, hash: meta.hash });   // saved again without a change
+        const data = packed.gzip ? await squeeze(packed.bytes) : packed.bytes;
+        if (cloud.maxObject && data.length > cloud.maxObject) return tooLarge(data.length);
+        const headers = { 'X-Stweb-Base': base, 'X-Stweb-Hash': packed.hash, 'X-Stweb-Enc': packed.gzip ? 'gzip' : 'none', 'Content-Type': 'application/octet-stream' };
+        if (meta.snapshot) headers['X-Stweb-Snapshot'] = '1';
+        res = await cloudFetch(path, { method: 'PUT', body: data, headers });
+        if (res.status === 413) {
+            const why = await res.json().catch(() => ({}));
+            if (why.reason === 'quota') throw new CloudError('ok', why.error || '云端空间已满，新的改动没有上传。');
+            return tooLarge(data.length);
+        }
+    }
+    if (res.ok) { const now = await res.json(); return save(meta.gone ? { base: now.etag, hash: '', gone: true } : { base: now.etag, hash: packed.hash }); }
+    if (res.status !== 412 || !retry) throw await cloudProblem(res, `「${key}」上传失败。`);
+    // Another device changed this item after the version this copy was based on.
+    const current = (await res.json().catch(() => ({}))).current;
+    if (!current) return pushOne(id, { ...meta, base: null }, false);
+    if (meta.gone) return save(current.deleted ? { base: current.etag, hash: '', gone: true } : { base: meta.base, gone: true });   // changed elsewhere: it comes back at the next start
+    if (!current.deleted && current.hash === packed.hash) return save({ base: current.etag, hash: packed.hash });
+    if (!meta.mtime) { await kv.set('sync:cursor', 0); return save({ base: null }); }             // a default made up here: the cloud's copy wins at the next start
+    if (kindOf(id) === 'chats' && !current.deleted) {
+        const other = await cloudFetch(path);
+        if (other.ok) {
+            let bytes = new Uint8Array(await other.arrayBuffer());
+            if (other.headers.get('X-Stweb-Enc') === 'gzip') bytes = await squeeze(bytes, true);
+            await keepChatCopy(key, JSON.parse(new TextDecoder().decode(bytes)), '另一台设备');
+        }
+    }
+    return pushOne(id, { ...meta, base: current.etag, snapshot: true }, false);
+}
+async function pushAll() {
+    const work = (await entries('sync')).filter(([, meta]) => meta.dirty && !meta.pristine).map(([id]) => id);
+    if (!work.length) return;
+    Object.assign(cloud, { phase: 'push', total: work.length, done: 0 });
+    for (const id of work) { const meta = await get('sync', id); if (meta?.dirty) await pushOne(id, meta); cloud.done++; }
+}
+async function runCycle({ pull = false, list = false, pulled = null }) {
+    try {
+        cloud.error = '';
+        if (!await probe()) return;
+        const joined = await kv.get('sync:joined', false);
+        if (!joined) pull = true;                               // nothing is uploaded before this device has taken a full copy
+        let listing = null;
+        if (pull || list) {
+            const res = await cloudFetch('list?since=' + (joined ? Math.max(0, await kv.get('sync:cursor', 0) - LIST_MARGIN) : 0));
+            if (!res.ok) throw await cloudProblem(res, '读不到云端的清单。');
+            listing = await res.json(); cloud.used = listing.used;
+        }
+        if (pull) { await adoptLocal(); await pullAll(listing.items); await kv.set('sync:cursor', listing.now); }
+        pulled?.();
+        if (listing) {
+            let news = 0;
+            for (const item of listing.items) { const meta = await get('sync', item.id); if (meta?.base !== item.etag && !(item.deleted && !await hasLocal(item.id))) news++; }
+            cloud.news = pull ? 0 : news;
+        }
+        await pushAll();
+        cloud.last = Date.now();
+    } catch (error) {
+        if (error instanceof CloudError) { if (error.state !== 'ok') cloud.state = error.state; cloud.error = error.message; }
+        else { if (cloud.state === 'ok') cloud.state = 'error'; cloud.error = String(error?.message || error); }
+    } finally { cloud.phase = ''; pulled?.(); }
+}
+function syncCycle(want = {}) {                                 // one at a time, in the order asked for
+    const run = cycleChain.then(() => runCycle(want));
+    cycleChain = run;
+    return run;
+}
+// The page itself is being loaded: fetch what other devices changed before SillyTavern asks for anything.
+function beginBoot() {
+    let pulled, skipped;
+    const pullDone = new Promise(resolve => { pulled = resolve; }), skip = new Promise(resolve => { skipped = resolve; });
+    releaseGate = skipped;
+    syncCycle({ pull: true, pulled });
+    const gate = Promise.race([pullDone, skip, sleep(BOOT_WAIT)]).then(() => { if (bootGate === gate) bootGate = null; });
+    bootGate = gate;
+}
+// Keeps the worker alive after a request long enough to upload what the request changed.
+async function afterRequest(answer) {
+    await answer.catch(() => {});
+    if (pushWanted) {
+        const mine = pushWanted;
+        await sleep(PUSH_DELAY);
+        if (pushWanted === mine) { pushWanted = 0; syncCycle(); }   // otherwise a later save restarted the wait
+    }
+    await cycleChain;
+}
+async function syncStatus() {
+    const pending = (await entries('sync')).filter(([, meta]) => meta.dirty && !meta.pristine).length;
+    return { ...cloud, account: cloud.account || await kv.get('sync:account', ''), joined: await kv.get('sync:joined', false), pending,
+        applied: await kv.get('sync:applied', 0), notes: await kv.get('sync:notes', []), booting: !!bootGate, version: STWEB_VERSION };
+}
+// The signed-in address differs from the one this device's data belongs to, and the user chose to carry on with it:
+// forget what was known about the old account's cloud copy and merge with the new one at the next start.
+async function switchAccount() {
+    cloud.state = 'unknown';
+    const res = await cloudFetch('me'), data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.email) return false;
+    for (const [id, meta] of await entries('sync')) { if (meta.gone) await rawDel('sync', id); else await rawPut('sync', id, { base: null, dirty: true, mtime: meta.mtime || 0 }); }
+    await kv.set('sync:account', data.email); await kv.set('sync:joined', false); await kv.set('sync:cursor', 0);
+    cloud.account = data.email;
+    return true;
+}
 
 // ---------- PNG card helpers ----------
 const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
@@ -159,9 +523,11 @@ async function charObject(avatar, record) {
 async function seed() {
     if (await kv.get('seeded')) return;
     for (const c of await fixtureJson('POST /api/characters/all', [])) {
-        if (!c.avatar || await get('characters', c.avatar)) continue;
+        // Skip what is already here, and what the cloud already knows about (it may have been deleted on purpose).
+        if (!c.avatar || await get('characters', c.avatar) || await get('sync', 'characters/' + c.avatar)) continue;
         let card; try { card = JSON.parse(c.json_data); } catch { continue; }
-        await put('characters', c.avatar, { card, png: null, added: Date.now() });
+        await rawPut('characters', c.avatar, { card, png: null, added: Date.now() });
+        await touched('characters', c.avatar, false, true);
     }
     await kv.set('seeded', true);
 }
@@ -460,12 +826,17 @@ const routes = {
         if (!LOCAL) return text('', 404);
         const b = await body(req), map = await kv.get('devSourceUrls', {}); map[b.source] = b.url; await kv.set('devSourceUrls', map); return json({ ok: true });
     },
+    'GET /stweb-data/sync/status': async () => json(await syncStatus()),
+    'POST /stweb-data/sync/tick': async req => { await syncCycle({ list: (await body(req)).list !== false }); return json(await syncStatus()); },
+    'POST /stweb-data/sync/skip': async () => { releaseGate?.(); return json({ ok: true }); },
+    'POST /stweb-data/sync/switch-account': async () => json({ ok: await switchAccount() }),
     'POST /api/backends/chat-completions/status': async req => completionStatus(await body(req)),
     'POST /api/backends/chat-completions/generate': async req => completionGenerate(await body(req), req.signal),
 };
 const stubs = { '/api/sprites/get': [], '/api/chats/group/get': [], '/api/files/verify': {}, '/api/assets/get': {}, '/api/backgrounds/folders': { folders: [], imageFolderMap: {} } };
 
 async function api(request, path, search) {
+    if (bootGate && !path.startsWith('/stweb-data/sync/')) await bootGate;   // the cloud's changes come in first
     const key = request.method + ' ' + path;
     if (routes[key]) return routes[key](request);
     if (path.startsWith('/api/tokenizers/')) {
@@ -492,7 +863,8 @@ async function indexResponse() {
     const map = ROOT === '/' ? '' : `<script type="importmap">${JSON.stringify({ imports: { '/': ROOT, [ROOT]: ROOT } })}</script>${shim}`;
     // Grey out what this build cannot do, so nobody picks an API or a source that will not connect.
     const guard = `<script>document.addEventListener('DOMContentLoaded',()=>{const ok=${JSON.stringify(Object.keys(SOURCES))};for(const o of document.querySelectorAll('#main_api option'))if(o.value!=='openai')o.disabled=true;for(const o of document.querySelectorAll('#chat_completion_source option'))if(!ok.includes(o.value))o.disabled=true})</script>`;
-    return new Response(html.replace(/<base href="\/">/i, `<base href="${ROOT}">${map}${guard}`), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    const syncUi = `<script src="${ROOT}stweb-data/sync-ui.js" defer></script>`;   // progress, state and notices for cloud sync
+    return new Response(html.replace(/<base href="\/">/i, `<base href="${ROOT}">${map}${guard}${syncUi}`), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 }
 
 self.addEventListener('fetch', event => {
@@ -507,14 +879,23 @@ self.addEventListener('fetch', event => {
     // loaded twice, and its relative imports must resolve inside ROOT.
     const passthrough = () => inRoot ? fetch(request) : Promise.resolve(Response.redirect(staticUrl(path) + url.search, 302));
     if (request.mode === 'navigate') {
-        if (inRoot && (path === '/' || path === '/index.html')) respond(indexResponse());
+        if (inRoot && (path === '/' || path === '/index.html')) {
+            beginBoot();
+            // If the page cannot be fetched because the sign-in in front of the site wants a fresh login,
+            // let the browser follow that redirect itself.
+            event.respondWith(indexResponse().catch(() => fetch(request)));
+        }
         // The server normally turns /callback/<source>?code=... into /?source=<source>&query=...; do the same.
         const callback = inRoot && path.match(/^\/callback\/([a-z]+)$/);
         if (callback) respond(Promise.resolve(Response.redirect(`${self.location.origin}${ROOT}?source=${callback[1]}&query=${encodeURIComponent(url.searchParams.toString())}`, 302)));
         return;
     }
     if (path === '/stweb-data/unhandled') return respond(Promise.resolve(json(unhandled)));
-    if (path === '/csrf-token' || path === '/version' || path.startsWith('/api/') || path === '/stweb-data/dev-source') return respond(api(request, path, url.search));
+    if (path === '/csrf-token' || path === '/version' || path.startsWith('/api/') || path === '/stweb-data/dev-source' || path.startsWith('/stweb-data/sync/')) {
+        const answer = api(request, path, url.search);
+        event.waitUntil(afterRequest(answer));
+        return respond(answer);
+    }
     if (path === '/thumbnail') {
         const type = url.searchParams.get('type'), file = url.searchParams.get('file') || '';
         if (type === 'avatar') return respond(avatarResponse(file));
