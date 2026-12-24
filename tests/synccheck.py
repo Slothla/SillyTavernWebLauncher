@@ -101,6 +101,12 @@ with sync_playwright() as p:
     check('the cloud picture is a PNG without the card text inside', pic[:4] == [137, 80, 78, 71] and not pic[4] and not pic[5], pic)
     check('A: wand menu shows the state', A.evaluate("() => document.querySelector('#stweb_sync_item [data-label]')?.textContent") == '云同步：已同步', A.evaluate("() => document.querySelector('#stweb_sync_item')?.outerHTML"))
 
+    A.evaluate("() => document.getElementById('stweb_sync_item').click()")
+    try: A.wait_for_selector('#stweb_sync_panel', timeout=8000); panel = A.evaluate("() => document.getElementById('stweb_sync_panel').innerText")
+    except Exception: panel = ''
+    check('A: the sync panel opens and names the account', 'a@example.invalid' in panel and 'API Key 不会上传' in panel, panel)
+    A.evaluate("() => document.querySelector('dialog[open] .popup-button-ok')?.click()"); time.sleep(1)
+
     # ---- device B: same account, empty browser ----
     ctxB, B = device(browser, 'a@example.invalid'); boot(B)
     got = B.evaluate("""async () => ({ names: await T.names(), chat: await T.chat('sync test'), world: (await T.json('api/worldinfo/get', { name: 'Sync Lore' })).entries?.[0]?.content,
@@ -190,5 +196,24 @@ with sync_playwright() as p:
     st = settle(C, 5)
     listD = D.evaluate("async () => (await T.cloudList()).items.map(i => i.id)")
     check("C: signed in as someone else, nothing goes into that person's cloud", st['state'] == 'mismatch' and not any('Lina' in i for i in listD), (st['state'], listD))
+
+    # ---- someone who played before signing in joins an account that already has data ----
+    ctxG, G = device(browser, 'f@example.invalid'); boot(G)
+    G.evaluate("async (CARD) => { await T.form('api/characters/import', { avatar: new File([CARD], 'Lina.json', { type: 'application/json' }), file_type: 'json' }); await T.saveChat('shared', ['from G']); }", CARD)
+    settle(G)
+    ctxF, F = device(browser); boot(F)
+    F.evaluate("async (CARD) => { await T.form('api/characters/import', { avatar: new File([CARD], 'Lina.json', { type: 'application/json' }), file_type: 'json' }); await T.saveChat('shared', ['from F, before signing in']); await T.saveChat('only F', ['kept']); }", CARD)
+    before = F.evaluate("() => T.tick(true)")
+    ctxF.add_cookies([{'name': 'CF_Authorization', 'value': mint('f@example.invalid'), 'domain': HOST, 'path': '/'}])
+    boot(F); st = settle(F)
+    chatsF = F.evaluate("async () => (await T.json('api/characters/chats', { avatar_url: 'Lina.png' })).map(c => c.file_name.slice(0, -6))")
+    mineF = next((c for c in chatsF if '本机副本' in c), None)
+    gotF = F.evaluate("async (copy) => ({ shared: await T.chat('shared'), copy: copy ? await T.chat(copy) : null, only: await T.chat('only F'), names: await T.names() })", mineF)
+    check('F: nothing was uploaded while signed out', before['state'] == 'no-login' and before['pending'] >= 1, before)
+    check('F: after signing in, both versions of the clashing chat exist', lines(gotF['shared']) == ['from G'] and gotF['copy'] and lines(gotF['copy']) == ['from F, before signing in'] and lines(gotF['only']) == ['kept'], (chatsF, gotF))
+    check('F: joined and uploaded what only it had', st['state'] == 'ok' and st['joined'] and st['pending'] == 0 and gotF['names'].count('Lina') == 1, (st['state'], st['pending'], gotF['names']))
+    boot(G)
+    gotG = G.evaluate("async (copy) => ({ only: await T.chat('only F'), copy: await T.chat(copy), shared: await T.chat('shared') })", mineF)
+    check("G: receives F's chats and keeps its own", lines(gotG['only']) == ['kept'] and lines(gotG['copy']) == ['from F, before signing in'] and lines(gotG['shared']) == ['from G'], gotG)
     browser.close()
 print('CHECK', 'PASS' if all(results) else 'FAIL', f'{sum(results)}/{len(results)}'); sys.exit(0 if all(results) else 1)

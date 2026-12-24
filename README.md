@@ -55,6 +55,38 @@ Cloudflare 控制台里的 New deployment 按钮是手动上传文件，不是�
 3. **模型接口允许浏览器跨域**。不允许的接口会报"浏览器直连接口失败"。
 4. 浏览器要支持 Service Worker 和 IndexedDB，不能是无痕模式。强制刷新（Ctrl+Shift+R）会绕过 Service Worker，回到引导页，普通刷新即可恢复。
 
+## 跨设备同步（只在 Cloudflare 部署下可用）
+
+站点自带一个很小的云端存储服务（`src/worker.mjs`，随站点一起部署，只应答 `/cloud/*`，数据放在 R2）。身份来自站点前面的 Cloudflare Access 邮箱验证：同一个邮箱在任何设备上登录，看到的是同一份数据；不同邮箱各有各的，互相看不到。GitHub Pages 上没有这个服务，同步自动关闭，其余功能不变。
+
+同步的内容：角色卡（卡数据和图片分开存）、聊天、世界书、预设/主题/快速回复、用户头像、设置。
+
+不同步的内容：API Key。设置里看起来像密钥的字段（反代密码等）上传前清空，取回时填回本机原来的值，而且只填回到名称和地址都没变的那一条。
+
+规则：
+
+- **云端 → 设备**只在页面启动时进行，赶在酒馆读数据之前。运行中发现其他设备有更新只提示刷新，不在酒馆运行时替换数据。
+- **设备 → 云端**在每次保存几秒后自动进行。设备完成第一次完整取回之前不上传任何东西，所以新设备的空白设置不会盖掉云端。
+- 每次上传都说明自己基于哪个版本。别的设备抢先改过时：聊天两份都留；其他内容以正在使用的设备为准，被覆盖的版本在云端留快照。
+- 删除会同步。
+- 云端每项最多留 3 份旧版本：每天最多自动留一份，冲突覆盖和删除时必留。界面里还没有恢复入口，接口是 `GET /cloud/h/<项目名>`。
+- 上限：单项 64 MiB；每个账号默认 2048 MiB，可用 Worker 变量 `QUOTA_MB` 调整。
+
+开启步骤（站点主人做一次）：
+
+1. Cloudflare 后台 → Workers & Pages → 这个 Worker → **Access** 标签页 → Protect this Worker behind Access，范围选 All traffic，策略里放允许登录的人。旧界面在 Settings → Domains & Routes 里对 workers.dev 点 Enable Cloudflare Access。
+2. 打开站点，按提示登录。左下角魔棒菜单里的"云同步"会显示状态。如果显示"还差一步设置"，点开它，把里面给出的 `TEAM_DOMAIN` 和 `POLICY_AUD` 两个值填到 Worker 的 Settings → Variables and Secrets（类型 Text），再刷新。`wrangler.jsonc` 里有 `keep_vars`，之后的部署不会冲掉它们。
+3. 存储桶不用手动建：`wrangler.jsonc` 里的 R2 绑定没写桶名，第一次部署时 Cloudflare 会自动建一个并一直沿用。
+
+本地测试（不需要 Cloudflare 账号，用 `wrangler dev` 和一个冒充邮箱验证的小服务）：
+
+```bash
+node tests/accessmock.mjs 8041 &
+(cd dist && npx wrangler dev --port 8040 --var TEAM_DOMAIN:http://127.0.0.1:8041 --var POLICY_AUD:test-aud) &
+python3 tests/synccheck.py http://127.0.0.1:8040 http://127.0.0.1:8041   # 多台"设备"互相同步
+# 接口本身的检查要加 --var QUOTA_MB:5 另起一个：python3 tests/cloudapi.py BASE MOCK
+```
+
 ## 已验证（无头 Chrome，同一套脚本分别跑真服务端和本构建，结果逐项对比）
 
 - 首次启动、新手引导、默认角色和背景。
@@ -80,7 +112,8 @@ Cloudflare 控制台里的 New deployment 按钮是手动上传文件，不是�
 - **头像裁剪**被忽略，上传什么存什么。
 - **扩展安装/更新**：浏览器里不能 git clone，扩展只能在构建时预置。
 - **依赖服务端的功能**全都没有：向量、网页搜索、翻译、TTS 中转、生图中转、Horde、分类器、数据备份、多用户。
-- **导出整站数据**还没做。现在只能逐个导出角色和聊天。清浏览器数据会全丢。
+- **导出整站数据**还没做，只能逐个导出角色和聊天。没开跨设备同步时，清浏览器数据会全丢；开了同步，云端有一份。
+- **跨设备同步**只在本地用 `wrangler dev` 和冒充的邮箱验证测过，真实的 Cloudflare Access 和 R2 上的表现要以实际部署为准。同一个账号两台设备同时改设置、预设或同一张卡时，后保存的一方生效。
 - **未在真实网络下验证的**：酒馆助手 iframe 里的 jQuery、Vue 是从 jsDelivr 加载的，测试环境屏蔽了这个域名，所以那部分没验证到；MVU 同理没测。
 - 只在 Chromium 上测过。
 
@@ -90,6 +123,7 @@ Cloudflare 控制台里的 New deployment 按钮是手动上传文件，不是�
 
 - 卡脚本和扩展读得到本站存的 API Key。**只放限额的小 Key。**
 - 不要和存有其他重要数据的站点放在同一个来源；最好连主域名都不同。
+- 开了跨设备同步后，卡脚本能以当前登录的身份读写这个账号在云端的那一份（碰不到别的账号）。所以云端要留旧版本，存储桶也不要和别的项目共用。
 
 ## 许可证
 

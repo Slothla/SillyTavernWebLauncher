@@ -66,8 +66,21 @@ jobs:
           python tests/defaults.py http://127.0.0.1:8030
           python tests/defaults.py http://127.0.0.1:8031/sub
 
+      - name: Cross-device sync against a local stand-in for the cloud
+        run: |
+          npm install --no-save --no-audit --no-fund --prefix /tmp/tools wrangler@4.177.0
+          node tests/accessmock.mjs 8041 &
+          start() { (cd dist && WRANGLER_SEND_METRICS=false npx --prefix /tmp/tools wrangler dev --port "$1" --ip 127.0.0.1 --persist-to "/tmp/cloud-$1" --var TEAM_DOMAIN:http://127.0.0.1:8041 --var POLICY_AUD:test-aud $2 > "/tmp/wrangler-$1.log" 2>&1 &); for i in $(seq 1 90); do curl -s -o /dev/null -m 2 "http://127.0.0.1:$1/sw.js" && return 0; sleep 1; done; cat "/tmp/wrangler-$1.log"; return 1; }
+          start 8040 "--var QUOTA_MB:5"
+          python tests/cloudapi.py http://127.0.0.1:8040 http://127.0.0.1:8041
+          start 8042 ""
+          python tests/synccheck.py http://127.0.0.1:8042 http://127.0.0.1:8041
+          pkill -f "wrangler dev" || true
+          rm -rf dist/.wrangler
+
       - name: Publish the built site to the gh-pages branch
         run: |
+          rm -rf dist/.wrangler
           cd dist
           git init -q -b gh-pages
           git config user.name "github-actions[bot]"
