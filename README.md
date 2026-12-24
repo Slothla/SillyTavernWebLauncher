@@ -46,6 +46,8 @@ python3 build.py --st SillyTavern --out dist
 
 换地址等于换了一个浏览器存储：在旧地址里导入的角色、聊天和 Key 不会出现在新地址。
 
+Cloudflare 控制台里的 New deployment 按钮是手动上传文件，不是按分支重新部署；正式站点靠 `gh-pages` 分支收到新推送来触发构建。
+
 硬性要求：
 
 1. **https 或 localhost**。直接双击 `index.html`（`file://`）不行，浏览器不给 Service Worker。
