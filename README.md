@@ -44,6 +44,8 @@ python3 build.py --st SillyTavern --out dist
 | GitHub Pages | 仓库 Settings → Pages → 来源选 `gh-pages` 分支。地址是 `用户名.github.io/仓库名/` |
 | Cloudflare Pages | 新建 Pages 项目连到这个仓库，生产分支选 `gh-pages`，构建命令留空，输出目录填 `/`。或者直接把 `dist/` 上传 |
 
+换地址等于换了一个浏览器存储：在旧地址里导入的角色、聊天和 Key 不会出现在新地址。
+
 硬性要求：
 
 1. **https 或 localhost**。直接双击 `index.html`（`file://`）不行，浏览器不给 Service Worker。

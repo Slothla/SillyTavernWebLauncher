@@ -116,6 +116,9 @@ def main():
         names.append(src.name)
     (data / 'extensions.json').write_text(json.dumps(names), encoding='utf-8')
     (out / '.nojekyll').write_text('')
+    # Cloudflare Pages treats a site without a top-level 404.html as a single-page app and answers every
+    # missing path with index.html. The worker relies on real 404s, so ship one.
+    (out / '404.html').write_text('<!DOCTYPE html><meta charset="utf-8"><title>404</title><p>Not found. <a href="./">Back to the start page</a></p>', encoding='utf-8')
     shutil.copy(st / 'LICENSE', out / 'LICENSE')
     files = [p for p in out.rglob('*') if p.is_file()]
     print(f'built {out}: {len(files)} files, {sum(p.stat().st_size for p in files) / 1048576:.1f} MB, '
