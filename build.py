@@ -112,7 +112,7 @@ def main():
     for folder in args.extension:
         src = Path(folder).resolve()
         dest = out / 'scripts/extensions/third-party' / src.name
-        shutil.copytree(src, dest, ignore=shutil.ignore_patterns('.git', 'node_modules', '.github'))
+        shutil.copytree(src, dest, ignore=shutil.ignore_patterns('.git', 'node_modules', '.github', '*.map'))
         names.append(src.name)
     (data / 'extensions.json').write_text(json.dumps(names), encoding='utf-8')
     (out / '.nojekyll').write_text('')

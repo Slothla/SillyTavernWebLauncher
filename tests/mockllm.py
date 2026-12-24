@@ -20,7 +20,7 @@ class H(BaseHTTPRequestHandler):
         except Exception: req = {}
         text = json.dumps(req.get('messages', ''), ensure_ascii=False)
         lore = 'LORE_SEEN' if '灯塔守则' in text else 'LORE_MISSING'
-        LOG.append({'path': self.path, 'auth': (self.headers.get('Authorization') or '')[:14], 'stream': bool(req.get('stream')), 'n': len(req.get('messages') or []), 'lore': lore, 'origin': self.headers.get('Origin')})
+        LOG.append({'path': self.path, 'auth': (self.headers.get('Authorization') or '')[:14], 'stream': bool(req.get('stream')), 'n': len(req.get('messages') or []), 'lore': lore, 'origin': self.headers.get('Origin'), 'title': self.headers.get('X-Title'), 'keys': sorted(req.keys())})
         reply = f'莉娜把提灯放在窗台上。「你回来了。」{lore} <status>好感:5|地点:灯塔</status>'
         if req.get('stream'):
             self.send_response(200); self.cors(); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
