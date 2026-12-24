@@ -31,8 +31,17 @@ with sync_playwright() as p:
         out['reply'] = page.locator('#chat .mes .mes_text').last.inner_text()[:20]
     except Exception as e:
         out['reply'] = 'FAILED ' + str(e)[:100]
+    # saved settings that point at an API this build cannot serve are steered back to Chat Completion
+    page.evaluate("""async () => {
+        const token = (await (await fetch('csrf-token')).json()).token, H = { 'Content-Type': 'application/json', 'X-CSRF-Token': token };
+        const s = JSON.parse((await (await fetch('api/settings/get', { method: 'POST', headers: H, body: '{}' })).json()).settings);
+        s.main_api = 'textgenerationwebui';
+        await fetch('api/settings/save', { method: 'POST', headers: H, body: JSON.stringify(s) });
+    }""")
+    page.reload(wait_until='load'); time.sleep(7)
+    out['guard'] = page.evaluate("() => [$('#main_api').val(), $('#main_api option[value=\"textgenerationwebui\"]').prop('disabled'), $('#chat_completion_source option[value=\"claude\"]').prop('disabled'), $('#chat_completion_source option[value=\"openrouter\"]').prop('disabled')]")
     b.close()
 last = json.load(urllib.request.urlopen('http://127.0.0.1:8020/_log'))[-1]
 out['title'], out['openrouter_fields'] = last.get('title'), [k for k in last.get('keys', []) if k in ('reasoning', 'plugins', 'provider', 'transforms')]
-ok = out['main_api'] == 'openai' and out['source'] == 'openrouter' and '莉娜' in out['reply'] and out['title'] == 'SillyTavern' and 'reasoning' in out['openrouter_fields']
+ok = out['main_api'] == 'openai' and out['source'] == 'openrouter' and '莉娜' in out['reply'] and out['title'] == 'SillyTavern' and 'reasoning' in out['openrouter_fields'] and out['guard'] == ['openai', True, True, False]
 print(json.dumps(out, ensure_ascii=False)); print('CHECK', 'PASS' if ok else 'FAIL'); sys.exit(0 if ok else 1)

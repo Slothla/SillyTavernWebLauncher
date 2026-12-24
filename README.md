@@ -61,6 +61,7 @@ python3 build.py --st SillyTavern --out dist
 - 角色绑定世界书后，关键词触发的条目进入了发给模型的提示词。
 - 部署在子路径（`/仓库名/`）时，上面的全流程同样通过。
 - 首次打开默认就是 Chat Completion + OpenRouter，填 Key 即可连接；发给 OpenRouter 的请求带上了酒馆服务端会加的那些字段。
+- 不支持的选项会被置灰：API 只留聊天补全，来源只留已接入的几种；已保存的设置若指向文本补全等，打开时自动切回聊天补全。
 - 预置提示词模板 1.17.10.1：原样加载，`EjsTemplate.evalTemplate` 能执行 EJS。
 - 预置酒馆助手 4.13.1：原样加载，`window.TavernHelper` 可用，卡里的 HTML 代码块被渲染进 iframe，iframe 里 `getVariables()` 调用成功。
 

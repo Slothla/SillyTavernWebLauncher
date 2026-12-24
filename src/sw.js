@@ -3,7 +3,7 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.3.0';
+const STWEB_VERSION = '0.3.1';
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
@@ -200,6 +200,7 @@ async function settingsResponse() {
     const base = await fixtureJson('POST /api/settings/get', { settings: '{}' }), saved = await kv.get('settings'), presets = await kv.get('presets', {}), removed = await kv.get('presetsRemoved', {});
     if (typeof saved === 'string') base.settings = saved;
     else base.settings = firstRunSettings(base.settings);
+    base.settings = supportedApiOnly(base.settings);
     for (const [id, [listKey, namesKey]] of Object.entries(STRING_PRESETS)) {
         const map = new Map((base[namesKey] || []).map((name, i) => [name, base[listKey][i]]));
         for (const name of removed[id] || []) map.delete(name);
@@ -223,6 +224,16 @@ function firstRunSettings(raw) {
         const settings = JSON.parse(raw);
         settings.main_api = 'openai';
         settings.oai_settings = { ...(settings.oai_settings || {}), chat_completion_source: 'openrouter' };
+        return JSON.stringify(settings);
+    } catch { return raw; }
+}
+// Text Completion, Kobold, NovelAI and Horde all need the real server. If saved settings point at one of
+// them, open on Chat Completion instead of leaving the user on an API that can never connect here.
+function supportedApiOnly(raw) {
+    try {
+        const settings = JSON.parse(raw);
+        if (settings.main_api === 'openai') return raw;
+        settings.main_api = 'openai';
         return JSON.stringify(settings);
     } catch { return raw; }
 }
@@ -478,7 +489,9 @@ async function indexResponse() {
     // so a small shim prefixes ROOT when a script element is given a root-absolute address.
     const shim = `<script>(()=>{const R=${JSON.stringify(ROOT)},d=Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'src');Object.defineProperty(HTMLScriptElement.prototype,'src',{configurable:true,enumerable:d.enumerable,get(){return d.get.call(this)},set(v){d.set.call(this,typeof v==='string'&&v[0]==='/'&&v[1]!=='/'&&!v.startsWith(R)?R+v.slice(1):v)}})})()</script>`;
     const map = ROOT === '/' ? '' : `<script type="importmap">${JSON.stringify({ imports: { '/': ROOT, [ROOT]: ROOT } })}</script>${shim}`;
-    return new Response(html.replace(/<base href="\/">/i, `<base href="${ROOT}">${map}`), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    // Grey out what this build cannot do, so nobody picks an API or a source that will not connect.
+    const guard = `<script>document.addEventListener('DOMContentLoaded',()=>{const ok=${JSON.stringify(Object.keys(SOURCES))};for(const o of document.querySelectorAll('#main_api option'))if(o.value!=='openai')o.disabled=true;for(const o of document.querySelectorAll('#chat_completion_source option'))if(!ok.includes(o.value))o.disabled=true})</script>`;
+    return new Response(html.replace(/<base href="\/">/i, `<base href="${ROOT}">${map}${guard}`), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 }
 
 self.addEventListener('fetch', event => {
