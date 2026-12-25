@@ -10,7 +10,7 @@ What it does:
   2. copies SillyTavern's public/ folder untouched, plus its default content (backgrounds, sample character)
   3. adds index.html (bootstrap), sw.js (the stand-in server) and any extensions to pre-install
 """
-import argparse, base64, json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.request
+import argparse, base64, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -79,6 +79,29 @@ def record(st, port, chrome):
     return fixtures, lib
 
 
+# Files that are not part of what a visitor's browser keeps: the worker itself (the browser handles its updates),
+# the page that installs it, the list, and what only the hosting side reads.
+NOT_LISTED = {'sw.js', 'index.html', '404.html', 'stweb-data/files.json', 'stweb-worker.mjs', 'wrangler.jsonc', '.assetsignore', '.nojekyll'}
+
+
+def stamp(out):
+    """List every file of the built site with a hash, and write the name of this exact set of files into sw.js.
+    The service worker keeps the files it has fetched, checks each against this list before keeping it, and treats a
+    different name as a new version. Run again after changing anything in the built folder."""
+    out = Path(out)
+    files, size = {}, 0
+    for path in sorted(out.rglob('*')):
+        rel = path.relative_to(out).as_posix()
+        if path.is_file() and rel not in NOT_LISTED and not rel.startswith(('.git/', '.wrangler/')):
+            files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+            size += path.stat().st_size
+    worker = re.sub(r"const BUILD = '[^']*';", "const BUILD = '';", (out / 'sw.js').read_text(encoding='utf-8'), count=1)
+    build = hashlib.sha256((worker + json.dumps(files, sort_keys=True)).encode('utf-8')).hexdigest()[:12]
+    (out / 'sw.js').write_text(worker.replace("const BUILD = '';", f"const BUILD = '{build}';", 1), encoding='utf-8')
+    (out / 'stweb-data/files.json').write_text(json.dumps({'build': build, 'size': size, 'files': files}, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    return build, len(files)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--st', required=True)
@@ -139,9 +162,11 @@ def main():
         'r2_buckets': [{'binding': 'BUCKET'}],
     }, indent=2) + '\n', encoding='utf-8')
     (out / '.assetsignore').write_text('.git\n.wrangler\nwrangler.jsonc\n.assetsignore\nstweb-worker.mjs\n', encoding='utf-8')
+    shutil.copy(HERE / 'src/signin.html', data / 'signin.html')
+    build, listed = stamp(out)
     files = [p for p in out.rglob('*') if p.is_file()]
     print(f'built {out}: {len(files)} files, {sum(p.stat().st_size for p in files) / 1048576:.1f} MB, '
-          f'{len(fixtures)} recorded answers, extensions: {names or "none"}')
+          f'{len(fixtures)} recorded answers, extensions: {names or "none"}, build {build} ({listed} files listed)')
 
 
 if __name__ == '__main__':

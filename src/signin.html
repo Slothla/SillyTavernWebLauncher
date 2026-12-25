@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录</title>
+<style>body{background:#111;color:#ccc;font:16px/1.6 system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0}</style>
+</head>
+<body>
+<p>登录好了，正在回到酒馆…</p>
+<script>
+/* The tavern itself opens from the files kept on this device, so it never meets the sign-in in front of the site.
+   This page is always fetched from the site: opening it is how a person signs in again when cloud sync says the login
+   has run out. Once it loads, the login is fresh, and it goes straight back. */
+location.replace(new URL('../', location.href).href);
+</script>
+</body>
+</html>

@@ -3,13 +3,16 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.6.0';
+const STWEB_VERSION = '0.7.0';
+const BUILD = '';                                            // build.py writes the name of the built set of files here
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
 
-self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+// A new version first gets its files ready (see "the site's own files" below), then takes over as soon as the old one is idle.
+let phase = 'running';
+self.addEventListener('install', event => { phase = 'installing'; event.waitUntil(prepareShell().catch(() => {}).then(() => self.skipWaiting())); });
+self.addEventListener('activate', event => { phase = 'running'; event.waitUntil(dropOldShells().catch(() => {}).then(() => self.clients.claim())); });
 self.addEventListener('message', event => { if (event.data === 'claim') event.waitUntil(self.clients.claim()); });
 
 // ---------- small helpers ----------
@@ -24,8 +27,100 @@ function humanizedDateTime(d = new Date()) {
 const uuid = () => crypto.randomUUID();
 async function body(request) { try { return await request.clone().json(); } catch { return {}; } }
 function fixtures() {
-    fixturesPromise ??= fetch(staticUrl('stweb-data/fixtures.json')).then(r => r.json()).catch(() => ({}));
+    fixturesPromise ??= site('stweb-data/fixtures.json').then(r => r.json()).catch(() => { fixturesPromise = null; return {}; });
     return fixturesPromise;
+}
+
+// ---------- the site's own files, kept on the device ----------
+// build.py lists every file of a build with a hash (stweb-data/files.json) and writes the build's name into BUILD above.
+// A file the page asks for is fetched once, checked against that list and kept in a cache named after the build. From
+// then on it is answered from there: opening the page no longer asks the server about a thousand files, and it opens
+// without a connection too. A new build has a new name. Its worker, while installing, carries the unchanged files over
+// from the old cache and fetches the changed ones that were in use; the old cache goes when the new worker has taken over.
+// Only bytes that match the list are ever kept, so a sign-in page or a file of another build cannot end up in there.
+// Without a build name (this file used as it is in src/) or without the list, files come from the network as before.
+const SHELL = 'stweb-shell-', listingUrl = () => staticUrl('stweb-data/files.json'), siteUrl = rel => staticUrl(encodePath(rel));
+const hex = buffer => [...new Uint8Array(buffer)].map(b => b.toString(16).padStart(2, '0')).join('');
+let shellPromise = null, shellFailed = 0, filling = null;
+async function pool(items, width, work) {
+    const queue = [...items];
+    await Promise.all(Array.from({ length: Math.min(width, queue.length) }, async () => { while (queue.length) await work(queue.shift()); }));
+}
+async function keep(s, rel, res) {
+    try {
+        const bytes = await res.arrayBuffer();
+        if (hex(await crypto.subtle.digest('SHA-256', bytes)).slice(0, 16) !== s.files[rel]) return false;
+        await s.cache.put(siteUrl(rel), new Response(bytes, { headers: { 'Content-Type': res.headers.get('Content-Type') || 'application/octet-stream' } }));
+        return true;
+    } catch { return false; }
+}
+const fetchKeep = async (s, rel) => { try { const res = await fetch(siteUrl(rel), { cache: 'no-cache' }); return res.status === 200 && res.type === 'basic' && await keep(s, rel, res); } catch { return false; } };
+// Makes sure this build's cache has its list, carrying over from older builds what has not changed.
+async function prepareShell() {
+    if (!BUILD || !self.caches) return null;
+    const cache = await caches.open(SHELL + BUILD), listed = await cache.match(listingUrl());
+    if (listed) { const had = await listed.json(); return { cache, files: had.files, size: had.size || 0 }; }
+    const res = await fetch(listingUrl(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('no file list');
+    const data = await res.json();
+    if (data?.build !== BUILD || !data.files) throw new Error('the file list belongs to another build');
+    const s = { cache, files: data.files, size: data.size || 0 }, changed = [];
+    for (const name of await caches.keys()) {
+        if (!name.startsWith(SHELL) || name === SHELL + BUILD) continue;
+        const old = await caches.open(name), before = (await (await old.match(listingUrl()))?.json().catch(() => null))?.files || {};
+        for (const request of await old.keys()) {
+            let rel = null; try { rel = decodeURIComponent(new URL(request.url).pathname.slice(ROOT.length)); } catch { /* not one of ours */ }
+            if (rel === null || typeof s.files[rel] !== 'string') continue;
+            if (before[rel] === s.files[rel]) { const kept = await old.match(request); if (kept) await cache.put(siteUrl(rel), kept); } else changed.push(rel);
+        }
+    }
+    await pool(changed, 6, rel => fetchKeep(s, rel));
+    await cache.put(listingUrl(), new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } }));   // last: the list being there says the cache is ready
+    if (phase === 'running') await dropOldShells();
+    return s;
+}
+async function dropOldShells() {
+    if (!self.caches) return;
+    if (BUILD && !await (await caches.open(SHELL + BUILD)).match(listingUrl())) return;       // nothing better yet: keep what there is, to carry it over later
+    for (const name of await caches.keys()) if (name.startsWith(SHELL) && name !== SHELL + BUILD) await caches.delete(name);
+}
+function shell() {
+    if (!shellPromise && Date.now() - shellFailed > 60000) shellPromise = prepareShell().catch(() => { shellFailed = Date.now(); shellPromise = null; return null; });
+    return shellPromise || Promise.resolve(null);
+}
+// One of the site's files, by its path inside the site. "request" is the page's own request when there is one.
+async function site(rel, request, event) {
+    const s = await shell(), listed = !!s && typeof s.files[rel] === 'string';
+    if (listed) { const kept = await s.cache.match(siteUrl(rel)); if (kept) return kept; }
+    // Ask the server whether its copy is still the one it gave out before: a stale copy from the browser's own cache
+    // would be a file of an older build.
+    const res = await fetch(listed ? (request ? new Request(request, { cache: 'no-cache' }) : new Request(siteUrl(rel), { cache: 'no-cache' })) : request || siteUrl(rel));
+    if (listed && res.status === 200 && res.type === 'basic') { const saving = keep(s, rel, res.clone()); if (event) event.waitUntil(saving); else await saving; }
+    return res;
+}
+// Sounds and videos are asked for in pieces ("Range: bytes=..."). Answer such a request from the whole file, kept or fetched
+// once, so that media does not go back to the site on every visit either.
+async function sitePart(rel, request, event) {
+    const s = await shell();
+    if (!s || typeof s.files[rel] !== 'string') return fetch(request);
+    const whole = await site(rel, null, event);
+    const asked = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') || '');
+    if (whole.status !== 200 || !asked || (!asked[1] && !asked[2])) return whole.status === 200 && !asked ? whole : fetch(request);
+    const bytes = await whole.arrayBuffer(), size = bytes.byteLength;
+    const start = asked[1] ? Number(asked[1]) : Math.max(0, size - Number(asked[2])), end = asked[1] && asked[2] ? Math.min(Number(asked[2]), size - 1) : size - 1;
+    if (start >= size || start > end) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
+    return new Response(bytes.slice(start, end + 1), { status: 206, headers: { 'Content-Type': whole.headers.get('Content-Type') || 'application/octet-stream', 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': String(end - start + 1), 'Accept-Ranges': 'bytes' } });
+}
+async function shellStatus() {
+    const s = await shell();
+    return { build: BUILD, total: s ? Object.keys(s.files).length : 0, kept: s ? Math.max(0, (await s.cache.keys()).length - 1) : 0, size: s ? s.size : 0, filling: !!filling };
+}
+// Fetch whatever has not been needed yet, so that everything is on the device.
+async function fillShell() {
+    const s = await shell();
+    if (!s) return;
+    const have = new Set((await s.cache.keys()).map(request => request.url));
+    await pool(Object.keys(s.files).filter(rel => !have.has(siteUrl(rel))), 4, rel => fetchKeep(s, rel));
 }
 async function fixtureJson(key, fallback) {
     const f = (await fixtures())[key];
@@ -138,7 +233,7 @@ let siteDefaults = null;
 async function option(name) {
     const own = await get('kv', 'opt:' + name);
     if (own !== undefined) return own;
-    siteDefaults ??= fetch(staticUrl('stweb-data/defaults.json')).then(r => r.ok ? r.json() : {}).catch(() => ({}));
+    siteDefaults ??= site('stweb-data/defaults.json').then(r => r.ok ? r.json() : {}).catch(() => ({}));
     return (await siteDefaults)?.[name] ?? false;
 }
 
@@ -625,8 +720,8 @@ async function avatarResponse(file, small = false) {
     const record = await get('characters', file);
     if (record?.png) return small ? thumbnail('avatar', file, record.png) : new Response(record.png, { headers: { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' } });
     // Some static hosts answer a missing file with their front page and status 200, so check the type too.
-    const fallback = await fetch(staticUrl('characters/' + encodePath(file)));
-    if (!fallback.ok || !(fallback.headers.get('Content-Type') || '').startsWith('image/')) return fetch(staticUrl('img/ai4.png'));
+    const fallback = await site('characters/' + file);
+    if (!fallback.ok || !(fallback.headers.get('Content-Type') || '').startsWith('image/')) return site('img/ai4.png');
     return small ? thumbnail('avatar', file, await fallback.blob()) : fallback;
 }
 
@@ -759,7 +854,7 @@ async function removePreset(id, name) {
 async function worldData(name) {
     const stored = await get('worlds', name);
     if (stored) return stored;
-    const res = await fetch(staticUrl('stweb-data/worlds/' + encodeURIComponent(name) + '.json'));
+    const res = await site('stweb-data/worlds/' + name + '.json');
     try { return res.ok ? await res.json() : { entries: {} }; } catch { return { entries: {} }; }
 }
 
@@ -900,7 +995,7 @@ const routes = {
         const b = await body(req), record = await get('characters', b.avatar_url);
         if (!record) return text('', 404);
         if (b.format === 'json') return new Response(JSON.stringify(record.card, null, 4), { headers: { 'Content-Type': 'application/json' } });
-        const source = record.png || await (await fetch(staticUrl('img/ai4.png'))).blob();
+        const source = record.png || await (await site('img/ai4.png')).blob();
         return new Response(writeCardToPng(new Uint8Array(await source.arrayBuffer()), record.card), { headers: { 'Content-Type': 'image/png' } });
     },
 
@@ -999,7 +1094,7 @@ const routes = {
 
     'GET /api/extensions/discover': async () => {
         const system = await fixtureJson('GET /api/extensions/discover', []);
-        const extra = await fetch(staticUrl('stweb-data/extensions.json')).then(r => r.ok ? r.json() : []).catch(() => []);
+        const extra = await site('stweb-data/extensions.json').then(r => r.ok ? r.json() : []).catch(() => []);
         return json([...system.filter(e => e.type === 'system'), ...extra.map(name => ({ type: 'global', name: 'third-party/' + name }))]);
     },
     'POST /api/extensions/version': async () => json({ currentBranchName: '', currentCommitHash: 'stweb', isUpToDate: true, remoteUrl: '' }),
@@ -1028,6 +1123,9 @@ const routes = {
     },
     'GET /stweb-data/options': async () => json(Object.fromEntries(await Promise.all(OPTIONS.map(async name => [name, !!await option(name)])))),
     'POST /stweb-data/options': async req => { const b = await body(req); for (const name of OPTIONS) if (typeof b[name] === 'boolean') await kv.set('opt:' + name, b[name]); return json({ ok: true }); },
+    'GET /stweb-data/shell': async () => json(await shellStatus()),
+    'POST /stweb-data/shell/fill': async () => { filling ??= fillShell().finally(() => { filling = null; }); return json({ ok: true }); },
+    'POST /stweb-data/shell/reset': async () => { shellPromise = null; shellFailed = 0; for (const name of await caches.keys()) if (name.startsWith(SHELL)) await caches.delete(name); return json({ ok: true }); },
     'GET /stweb-data/sync/status': async () => json(await syncStatus()),
     'POST /stweb-data/sync/tick': async req => { await syncCycle({ list: (await body(req)).list !== false }); return json(await syncStatus()); },
     'POST /stweb-data/sync/skip': async () => { releaseGate?.(); return json({ ok: true }); },
@@ -1038,7 +1136,7 @@ const routes = {
 const stubs = { '/api/sprites/get': [], '/api/chats/group/get': [], '/api/files/verify': {}, '/api/assets/get': {}, '/api/backgrounds/folders': { folders: [], imageFolderMap: {} } };
 
 async function api(request, path, search) {
-    if (bootGate && !path.startsWith('/stweb-data/sync/')) await bootGate;   // the cloud's changes come in first
+    if (bootGate && !path.startsWith('/stweb-data/sync/') && !path.startsWith('/stweb-data/shell')) await bootGate;   // the cloud's changes come in first
     const key = request.method + ' ' + path;
     if (routes[key]) return routes[key](request);
     if (path.startsWith('/api/tokenizers/')) {
@@ -1056,7 +1154,7 @@ async function api(request, path, search) {
 
 async function indexResponse() {
     // SillyTavern's page says <base href="/">; point it at wherever this build is actually deployed.
-    const html = await (await fetch(staticUrl('stweb-data/st-index.html'), { cache: 'no-cache' })).text();
+    const html = await (await site('stweb-data/st-index.html')).text();
     // SillyTavern mixes imports like '/script.js' with relative ones. In a subfolder those would name two
     // different modules, so an import map folds every root-absolute import back into ROOT.
     // Extensions are started with <script src="/scripts/extensions/...">, which an import map cannot reach,
@@ -1094,9 +1192,10 @@ self.addEventListener('fetch', event => {
         return;
     }
     if (path === '/stweb-data/unhandled') return respond(Promise.resolve(json(unhandled)));
-    if (path === '/csrf-token' || path === '/version' || path.startsWith('/api/') || path === '/stweb-data/dev-source' || path === '/stweb-data/options' || path.startsWith('/stweb-data/sync/')) {
+    if (path === '/csrf-token' || path === '/version' || path.startsWith('/api/') || path === '/stweb-data/dev-source' || path === '/stweb-data/options' || path.startsWith('/stweb-data/shell') || path.startsWith('/stweb-data/sync/')) {
         const answer = api(request, path, url.search);
         event.waitUntil(afterRequest(answer));
+        if (path === '/stweb-data/shell/fill') event.waitUntil(answer.then(() => filling, () => {}));
         return respond(answer);
     }
     if (path === '/thumbnail') {
@@ -1105,7 +1204,7 @@ self.addEventListener('fetch', event => {
         const dir = type === 'persona' ? 'User Avatars/' : 'backgrounds/';
         return respond(get('files', dir + file).then(async blob => {
             if (!blob) {
-                const shipped = await fetch(staticUrl(dir + encodePath(file)));
+                const shipped = await site(dir + file);
                 if (!shipped.ok || !(shipped.headers.get('Content-Type') || '').startsWith('image/')) return shipped;
                 blob = await shipped.blob();
             }
@@ -1113,6 +1212,11 @@ self.addEventListener('fetch', event => {
         }));
     }
     if (path.startsWith('/characters/') && !path.slice(12).includes('/')) return respond(avatarResponse(decodeURIComponent(path.slice(12))));
-    if (path.startsWith('/User%20Avatars/')) { const file = decodeURIComponent(path.slice(16)); return respond(get('files', 'User Avatars/' + file).then(blob => blob ? new Response(blob) : passthrough())); }
+    if (path.startsWith('/User%20Avatars/')) { const file = decodeURIComponent(path.slice(16)); return respond(get('files', 'User Avatars/' + file).then(blob => blob ? new Response(blob) : inRoot ? site('User Avatars/' + file, request, event) : passthrough())); }
     if (!inRoot) return respond(passthrough());
+    // Whatever is left inside the site is one of its own files.
+    if (request.method === 'GET') {
+        let rel = ''; try { rel = decodeURIComponent(path.slice(1)); } catch { /* not a path of ours */ }
+        if (rel) event.respondWith(request.headers.has('range') ? sitePart(rel, request, event) : site(rel, request, event));
+    }
 });

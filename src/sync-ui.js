@@ -7,6 +7,9 @@
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const call = (name, data) => fetch('stweb-data/sync/' + name, data === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), keepalive: true }).then(r => r.json());
     const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+    // The tavern opens from the files kept on this device and never meets the sign-in in front of the site. This small page is
+    // always fetched from the site, so opening it is what brings the sign-in up; it comes straight back afterwards.
+    const signIn = () => { location.href = new URL('stweb-data/signin.html?t=' + Date.now(), document.baseURI).href; };   // a fresh address each time, so no cache answers for the site
     const megabytes = bytes => (bytes / 1048576).toFixed(bytes < 104857600 ? 1 : 0) + ' MB';
     let status = null, appliedAtLoad = 0, refreshNotice = null, toldState = '', toldError = '', item = null, timer = null, idleRounds = 0;
     let seenNotes = Number(localStorage.getItem('stweb-sync-notes') || 0);
@@ -63,7 +66,7 @@
         }
         if (status.state !== toldState) {
             toldState = status.state;
-            if (status.state === 'signin') toast.warning('点这里重新登录，之后会接着同步。', '云同步的登录过期了', { ...sticky, onclick: () => location.reload() });
+            if (status.state === 'signin') toast.warning('点这里重新登录，之后会接着同步。', '云同步的登录过期了', { ...sticky, onclick: signIn });
             if (status.state === 'mismatch') toast.warning('点左下角魔棒菜单里的"云同步"看怎么处理。', '云同步：登录的邮箱和这台设备的数据对不上', sticky);
         }
         if (status.state === 'ok' && status.error && status.error !== toldError) { toldError = status.error; toast.warning(status.error, '云同步', { timeOut: 15000 }); }
@@ -92,7 +95,7 @@
             body = '<p>这个站点还没有开启邮箱验证登录，所以数据只存在这台设备的浏览器里。</p><p style="opacity:.8">站点主人在 Cloudflare 后台这个 Worker 的 Security 标签页点 Enable access（范围选 All traffic）之后，这里就会开始同步。</p>';
         } else if (s.state === 'signin') {
             body = '<p>云同步的登录过期了。重新登录之后会接着同步，这台设备上没传完的改动不会丢。</p>';
-            buttons = button('reload', '重新登录');
+            buttons = button('signin', '重新登录');
         } else if (s.state === 'mismatch') {
             body = `<p>${esc(s.error)}</p><p style="opacity:.8">如果只是登错了邮箱，先退出登录再用原来的邮箱进来。如果以后就用现在这个邮箱，可以把这台设备上的数据并进去。</p>`;
             buttons = button('logout', '退出登录') + button('switch', '并入现在登录的账号');
@@ -114,6 +117,7 @@
         const act = event.target.closest?.('[data-stweb-sync]')?.dataset.stwebSync;
         if (!act) return;
         if (act === 'logout') { location.href = new URL('cdn-cgi/access/logout', document.baseURI).href; return; }
+        if (act === 'signin') { signIn(); return; }
         if (act === 'switch') await call('switch-account', {}).catch(() => {});
         if (act === 'retry') { await tick(); document.getElementById('stweb_sync_panel')?.replaceWith(Object.assign(document.createElement('div'), { innerHTML: panelHtml() }).firstElementChild); return; }
         await call('tick', { list: false }).catch(() => {});      // send what is still waiting, then start over

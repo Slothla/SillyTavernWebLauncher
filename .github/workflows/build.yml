@@ -71,6 +71,8 @@ jobs:
           python tests/simplecheck.py http://127.0.0.1:8031/sub
           python tests/lazycheck.py http://127.0.0.1:8030
           python tests/lazycheck.py http://127.0.0.1:8031/sub
+          python tests/shellcheck.py dist
+          python tests/shellcheck.py dist sub
 
       - name: Cross-device sync against a local stand-in for the cloud
         run: |

@@ -187,6 +187,26 @@ with sync_playwright() as p:
     C.evaluate("() => T.saveChat('offline chat', ['written while signed out'])")
     st = C.evaluate("() => T.tick(true)")
     check('C: an expired sign-in is noticed, the change waits', st['state'] == 'signin' and st['pending'] >= 1, st)
+    # The page opens from the files kept on the device, so an expired sign-in no longer stops it at the door: it has to say so itself.
+    visited = []
+    C.on('framenavigated', lambda frame: visited.append(frame.url) if frame == C.main_frame else None)
+    boot(C)
+    try:
+        C.wait_for_function("() => [...document.querySelectorAll('#toast-container .toast')].some(t => t.innerText.includes('登录过期'))", timeout=30000)
+    except Exception:
+        pass
+    shown = C.evaluate("() => ({ toasts: [...document.querySelectorAll('#toast-container .toast')].map(t => t.innerText.replace(/\\n/g, ' / ')), ready: !!document.getElementById('send_textarea') })")
+    kept = C.evaluate("async () => { for (const name of await caches.keys()) if (name.startsWith('stweb-shell-')) return !!await (await caches.open(name)).match(new URL('stweb-data/st-index.html', document.baseURI).href); return null; }")
+    check('C: with the sign-in expired the page still opens and offers to sign in again', shown['ready'] and any('登录过期' in t for t in shown['toasts']) and C.evaluate("async () => (await T.status()).state") == 'signin', shown)
+    check("C: SillyTavern's page itself is among the files kept on the device", kept is True, kept)
+    visited.clear()
+    try:
+        C.click('#toast-container .toast:has-text("登录过期")')
+        C.wait_for_function("() => !!document.getElementById('send_textarea') && !!window.$ && !!window.T && !location.pathname.includes('signin')", timeout=60000)
+    except Exception:
+        pass
+    time.sleep(3)
+    check('C: the offer leads through the sign-in page of the site and back', any('stweb-data/signin' in url for url in visited) and not C.url.rstrip('/').endswith('signin') and 'signin' not in C.url, visited[:4])
     ctxC.clear_cookies(); ctxC.add_cookies([{'name': 'CF_Authorization', 'value': mint('a@example.invalid'), 'domain': HOST, 'path': '/'}])
     st = settle(C)
     listed = C.evaluate("async () => (await T.cloudList()).items.filter(i => !i.deleted).map(i => i.id)")
