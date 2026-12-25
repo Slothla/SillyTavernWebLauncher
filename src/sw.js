@@ -3,7 +3,7 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.4.1';
+const STWEB_VERSION = '0.4.2';
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
@@ -796,7 +796,63 @@ const routes = {
         for (const [key, value] of await entries('chats')) { const slash = key.indexOf('/'), avatar = key.slice(0, slash) + '.png'; if (await get('characters', avatar)) out.push({ ...chatInfo({ file: key.slice(slash + 1), ...value }), avatar, _updated: value.updated || 0 }); }
         return json(out.sort((x, y) => y._updated - x._updated).slice(0, Number(b.max) || 15));
     },
-    'POST /api/chats/search': async () => json([]),
+    // "Manage chat files" gets its list here, with or without search words. The words may be spread over several
+    // messages of a chat, or stand in its name, exactly as the server matches them.
+    'POST /api/chats/search': async req => {
+        const b = await body(req), words = String(b.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean), out = [];
+        if (b.group_id) return json([]);
+        let rows;
+        if (b.all) {
+            rows = (await entries('chats')).map(([key, value]) => ({ file: key.slice(key.indexOf('/') + 1), avatar: key.slice(0, key.indexOf('/')) + '.png', ...value }));
+            rows.sort((x, y) => (y.updated || 0) - (x.updated || 0));
+        } else rows = await chatRows(b.avatar_url);
+        const limit = Number(b.max) > 0 ? Number(b.max) : Infinity, tail = t => t.length > 400 ? '...' + t.slice(-400) : t;
+        for (const row of rows) {
+            if (out.length >= limit) break;
+            const info = chatInfo(row), messages = (row.lines || []).slice(1);
+            let missing = words, hit;
+            for (const m of words.length ? messages : []) {
+                const mes = String(m?.mes || ''), low = mes.toLowerCase();
+                missing = missing.filter(w => !low.includes(w));
+                if (!missing.length) { hit = mes; break; }
+            }
+            if (words.length && hit === undefined && !words.every(w => row.file.toLowerCase().includes(w))) continue;
+            let excerpt;
+            if (hit !== undefined) {
+                const low = hit.toLowerCase(), at = words.map(w => low.indexOf(w)).filter(i => i >= 0), start = Math.max(0, Math.min(...at, hit.length) - 100);
+                excerpt = (start > 0 ? '...' : '') + hit.slice(start, start + 400) + (start + 400 < hit.length ? '...' : '');
+            }
+            out.push({ file_name: row.file, file_size: info.file_size, message_count: info.chat_items, is_empty: (row.lines || []).length <= 1 && (row.lines?.[0]?.mes === undefined),
+                last_mes: info.last_mes, preview_message: tail(String(info.mes || '')), match_message: excerpt, avatar: row.avatar });
+        }
+        return json(out);
+    },
+    // The export buttons next to each chat in that window: the raw chat file, or a plain "name: text" transcript.
+    'POST /api/chats/export': async req => {
+        const b = await body(req);
+        if (!b.file || b.is_group) return json({ message: 'stweb: only chats with one character can be exported.' }, 400);
+        const row = await get('chats', folderOf(b.avatar_url) + '/' + String(b.file).replace(/\.jsonl$/, ''));
+        if (!row) return json({ message: `Could not find JSONL file to export. Source chat file: ${b.file}.` }, 404);
+        const lines = row.lines || [];
+        const result = b.format === 'jsonl' ? lines.map(line => JSON.stringify(line)).join('\n')
+            : lines.filter(m => m && !m.is_system && m.mes).map(m => `${m.name}: ${String(m.extra?.display_text || m.mes).replace(/\r?\n/g, '\n')}\n\n`).join('');
+        return json({ message: `Chat saved to ${b.exportfilename}`, result });
+    },
+    // "Import chat" in the same window. Only SillyTavern's own .jsonl files (what the export above writes); other apps' formats are not converted.
+    'POST /api/chats/import': async req => {
+        const form = await req.formData(), file = form.get('avatar'), folder = folderOf(String(form.get('avatar_url') || ''));
+        if (!file || typeof file === 'string' || !folder) return json({ error: true }, 400);
+        if (String(form.get('file_type') || '').toLowerCase() !== 'jsonl') return json({ error: true });
+        let lines;
+        try { lines = (await file.text()).split('\n').filter(line => line.trim()).map(line => JSON.parse(line)); } catch { return json({ error: true }); }
+        const head = lines[0];
+        if (!head || (head.user_name === undefined && head.name === undefined && head.chat_metadata === undefined)) return json({ error: true });
+        const who = String(form.get('character_name') || '').replace(/[\\/:*?"<>|]/g, '').trim() || 'Character';
+        let name = `${who} - ${humanizedDateTime()} imported`;
+        for (let n = 1; await get('chats', folder + '/' + name); n++) name = `${who} - ${humanizedDateTime()} imported ${n}`;
+        await put('chats', folder + '/' + name, { lines, updated: Date.now() });
+        return json({ res: true, fileNames: [name + '.jsonl'] });
+    },
 
     'POST /api/worldinfo/get': async req => json(await worldData((await body(req)).name)),
     'POST /api/worldinfo/edit': async req => { const b = await body(req); await put('worlds', b.name, b.data); const removed = await kv.get('presetsRemoved', {}); removed.worlds = (removed.worlds || []).filter(n => n !== b.name); await kv.set('presetsRemoved', removed); return json({ ok: true }); },
