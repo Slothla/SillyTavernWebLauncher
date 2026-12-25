@@ -66,6 +66,7 @@ jobs:
           python tests/defaults.py http://127.0.0.1:8030
           python tests/defaults.py http://127.0.0.1:8031/sub
           python tests/loadingcheck.py http://127.0.0.1:8030
+          python tests/chatlist.py http://127.0.0.1:8030
 
       - name: Cross-device sync against a local stand-in for the cloud
         run: |
