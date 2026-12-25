@@ -15,7 +15,7 @@
     let simple = stored() !== '0', view = 'home', ready = false, root = null, bar = null, hintBox = null;
     // SillyTavern's context is a snapshot (the open character and chat are plain values in it), so ask for a new one on every use.
     const ctx = new Proxy({}, { get: (_, key) => window.SillyTavern.getContext()[key] });
-    let recent = [], sync = null, options = {}, hint = null, page = null, menuFor = null, cardFilter = '', modelFilter = '', modelOpen = false, connecting = 0, connectNote = '';
+    let recent = [], sync = null, options = {}, kept = null, keptTimer = 0, hint = null, page = null, menuFor = null, cardFilter = '', modelFilter = '', modelOpen = false, connecting = 0, connectNote = '';
     const form = { source: '', key: '', url: '', model: '' };
     const chosen = () => { const now = ctx.chatCompletionSettings?.chat_completion_source; return form.source || (SOURCES.some(s => s[0] === now) ? now : 'openrouter'); };
 
@@ -149,6 +149,17 @@ html.stweb-simple:not(.stweb-home) #stweb-simple-bar { display: flex; }
     async function loadSync() {
         try { sync = await (await fetch('stweb-data/sync/status')).json(); } catch { sync = null; }
         try { const res = await fetch('stweb-data/options'); options = res.ok ? await res.json() : {}; } catch { options = {}; }
+        await loadKept();
+    }
+    // How many of the site's own files are already kept on this device (the service worker keeps each one the first time it is used).
+    async function loadKept() {
+        try { const res = await fetch('stweb-data/shell'); kept = res.ok ? await res.json() : null; } catch { kept = null; }
+        clearTimeout(keptTimer);
+        if (kept?.filling) keptTimer = setTimeout(async () => { await loadKept(); if (view === 'home') render(); }, 2000);
+    }
+    async function keepAll() {
+        try { await fetch('stweb-data/shell/fill', { method: 'POST' }); } catch { toast('error', '没能开始。'); }
+        await loadKept(); render();
     }
     // Kept by the service worker for this device. It decides what the card list is given, so it takes effect at the next page load.
     async function setOption(name, value) {
@@ -351,7 +362,8 @@ html.stweb-simple:not(.stweb-home) #stweb-simple-bar { display: flex; }
             <div><span>思考强度</span><select data-set="effort" aria-label="思考强度">${Object.entries(EFFORT).map(([id, name]) => `<option value="${id}" ${id === effort ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
             <div><span>边生成边显示</span><button type="button" class="sts-switch" role="switch" aria-checked="${s.stream_openai ? 'true' : 'false'}" aria-label="边生成边显示" data-set="stream"><i></i></button></div>
             ${'lazyCards' in options ? `<div><span>卡的内容用到再加载<br><span class="sts-small sts-muted">卡多、卡重时省内存，打开更快</span></span><button type="button" class="sts-switch" role="switch" aria-checked="${options.lazyCards ? 'true' : 'false'}" aria-label="卡的内容用到再加载" data-set="lazy"><i></i></button></div>` : ''}
-        </div>${options.lazyCards ? '<p class="sts-small sts-muted">开着“用到再加载”时，没打开的角色只有名字和头像在内存里。个别扩展要读没打开的角色的内容会读不到，遇到就关掉它。</p>' : ''}<p class="sts-small sts-muted">预设、世界书、正则、扩展设置都还在，点右上角的“完整界面”就是原版酒馆，随时能切回来。</p></section>`;
+        </div>${options.lazyCards ? '<p class="sts-small sts-muted">开着“用到再加载”时，没打开的角色只有名字和头像在内存里。个别扩展要读没打开的角色的内容会读不到，遇到就关掉它。</p>' : ''}${kept?.total ? `<p class="sts-small sts-muted" data-part="kept">站点文件已有 ${kept.kept} / ${kept.total} 个存在这台设备上，用到哪个存哪个，打开时不用再向服务器要。${kept.kept >= kept.total ? '现在没网也能打开。' : kept.filling ? '正在把剩下的存下来…' : ''}</p>
+            ${kept.kept < kept.total && !kept.filling ? `<button type="button" class="sts-btn" data-act="keep-all">把剩下的也存下来${kept.size ? `（整站约 ${Math.round(kept.size / 1048576)} MB）` : ''}</button>` : ''}` : ''}<p class="sts-small sts-muted">预设、世界书、正则、扩展设置都还在，点右上角的“完整界面”就是原版酒馆，随时能切回来。</p></section>`;
     }
     function header(back) {
         return `<div class="sts-row">${back ? '<button type="button" class="sts-btn" data-act="home">‹ 首页</button><span class="sts-grow"></span>' : '<b style="font-size:17px">酒馆</b><span class="sts-pill">简单模式</span><span class="sts-grow"></span>'}
@@ -462,6 +474,7 @@ html.stweb-simple:not(.stweb-home) #stweb-simple-bar { display: flex; }
         if (act === 'connect') return connect();
         if (act === 'authorize') return window.$('.openrouter_authorize').first().trigger('click');
         if (act === 'import') return $id('character_import_file')?.click();
+        if (act === 'keep-all') return keepAll();
         if (act === 'character') return go('character', avatar);
         if (act === 'chat') return openChat(avatar, file);
         if (act === 'continue') return openChat(avatar);
@@ -527,6 +540,8 @@ html.stweb-simple:not(.stweb-home) #stweb-simple-bar { display: flex; }
         window.__stwebSimple = { get view() { return view; }, get simple() { return simple; }, get hint() { return currentHint(); }, set: setSimple, go };
         if (simple) await go('home'); else paint();
         reconnect();
+        // Ask now whether the site has a newer version, rather than leaving the moment to the browser.
+        navigator.serviceWorker?.getRegistration?.().then(registration => registration?.update()).catch(() => {});
     }
     start().catch(error => { console.error('stweb simple mode failed to start', error); simple = false; paint(); });
 })();
