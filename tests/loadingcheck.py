@@ -45,7 +45,7 @@ with sync_playwright() as p:
     before = page.evaluate(STATE)
 
     # an ordinary card: opened in a blink, nothing to announce
-    page.evaluate(OPEN, 'Light'); time.sleep(4)
+    page.evaluate(OPEN, 'Light'); time.sleep(6)      # SillyTavern's own saving goes on for about 2.5 s, then 1.5 s of quiet ends the run
     light = page.evaluate(STATE)
     check('ordinary card: a run was started and ended without showing anything', light['runs'] == before['runs'] + 1 and light['shown'] == before['shown'] and not light['active'] and not light['visible'], (before, light))
 

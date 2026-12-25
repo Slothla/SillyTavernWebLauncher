@@ -3,7 +3,7 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.4.2';
+const STWEB_VERSION = '0.5.0';
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
@@ -539,12 +539,51 @@ async function uniqueAvatar(name) {
     const base = String(name).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 80) || 'character', taken = new Set(await keys('characters'));
     for (let i = 0; ; i++) { const candidate = base + (i || '') + '.png'; if (!taken.has(candidate)) return candidate; }
 }
-async function avatarResponse(file) {
+async function avatarResponse(file, small = false) {
     const record = await get('characters', file);
-    if (record?.png) return new Response(record.png, { headers: { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' } });
+    if (record?.png) return small ? thumbnail('avatar', file, record.png) : new Response(record.png, { headers: { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' } });
     // Some static hosts answer a missing file with their front page and status 200, so check the type too.
     const fallback = await fetch(staticUrl('characters/' + encodePath(file)));
-    return fallback.ok && (fallback.headers.get('Content-Type') || '').startsWith('image/') ? fallback : fetch(staticUrl('img/ai4.png'));
+    if (!fallback.ok || !(fallback.headers.get('Content-Type') || '').startsWith('image/')) return fetch(staticUrl('img/ai4.png'));
+    return small ? thumbnail('avatar', file, await fallback.blob()) : fallback;
+}
+
+// ---------- small pictures for lists ----------
+// The server hands lists a small copy of each picture. Without one, the page decodes the whole card picture to draw a
+// 48px avatar, which costs about 5 MB of memory per card. So make the small copy here, once per picture, and keep it in
+// the browser's cache storage. It is not part of the synced data: it can always be made again from the original.
+const THUMB_SIZE = { avatar: [192, 288], persona: [192, 288], bg: [320, 180] }, thumbJobs = new Map(), thumbSkip = new Set();
+async function thumbnail(kind, name, blob) {
+    const whole = () => new Response(blob, { headers: { 'Content-Type': blob.type || 'image/png', 'Cache-Control': 'no-store' } });
+    if (!THUMB_SIZE[kind] || !blob?.size || typeof createImageBitmap !== 'function' || typeof OffscreenCanvas !== 'function' || !self.caches) return whole();
+    try {
+        const start = await blob.slice(0, 65536).arrayBuffer();
+        const mark = [...new Uint8Array(await crypto.subtle.digest('SHA-1', start))].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join('');
+        const prefix = `${self.location.origin}${ROOT}stweb-thumb/${kind}/${encodeURIComponent(name)}?`, address = `${prefix}v=${blob.size}-${mark}`;
+        if (thumbSkip.has(address)) return whole();
+        const cache = await caches.open('stweb-thumbs-1'), ready = await cache.match(address);
+        if (ready) return ready;
+        if (!thumbJobs.has(address)) thumbJobs.set(address, (async () => {
+            // Animated pictures stay as they are: a small still copy would stop them moving.
+            const head = new TextDecoder('latin1').decode(start.slice(0, 4096));
+            if (blob.type === 'image/gif' || head.startsWith('GIF8') || head.includes('acTL') || head.includes('ANIM')) return false;
+            const [w, h] = THUMB_SIZE[kind], picture = await createImageBitmap(blob);
+            try {
+                if (picture.width <= w * 1.5 && picture.height <= h * 1.5) return false;
+                const scale = Math.max(w / picture.width, h / picture.height), cutW = w / scale, cutH = h / scale;
+                const canvas = new OffscreenCanvas(w, h), pen = canvas.getContext('2d');
+                pen.imageSmoothingQuality = 'high';
+                pen.drawImage(picture, (picture.width - cutW) / 2, (picture.height - cutH) / 2, cutW, cutH, 0, 0, w, h);
+                const made = await canvas.convertToBlob({ type: 'image/webp', quality: 0.9 });
+                for (const old of await cache.keys()) if (old.url.startsWith(prefix)) await cache.delete(old);
+                await cache.put(address, new Response(made, { headers: { 'Content-Type': made.type, 'Cache-Control': 'no-store', 'X-Stweb-Thumb': `${w}x${h}` } }));
+                return true;
+            } finally { picture.close(); }
+        })().finally(() => thumbJobs.delete(address)));
+        if (await thumbJobs.get(address)) return (await cache.match(address)) || whole();
+        thumbSkip.add(address);
+        return whole();
+    } catch { return whole(); }
 }
 function applyForm(card, form) {
     const d = card.data, value = k => form.get(k), has = k => form.has(k);
@@ -939,8 +978,8 @@ async function indexResponse() {
     const map = ROOT === '/' ? '' : `<script type="importmap">${JSON.stringify({ imports: { '/': ROOT, [ROOT]: ROOT } })}</script>${shim}`;
     // Grey out what this build cannot do, so nobody picks an API or a source that will not connect.
     const guard = `<script>document.addEventListener('DOMContentLoaded',()=>{const ok=${JSON.stringify(Object.keys(SOURCES))};for(const o of document.querySelectorAll('#main_api option'))if(o.value!=='openai')o.disabled=true;for(const o of document.querySelectorAll('#chat_completion_source option'))if(!ok.includes(o.value))o.disabled=true})</script>`;
-    // Two small page scripts of our own: cloud sync's progress and notices, and the "starting up" notice for big cards.
-    const extras = `<script src="${ROOT}stweb-data/sync-ui.js" defer></script><script src="${ROOT}stweb-data/loading-ui.js" defer></script>`;
+    // Small page scripts of our own: cloud sync's progress and notices, the "starting up" notice for big cards, and simple mode.
+    const extras = `<script src="${ROOT}stweb-data/sync-ui.js" defer></script><script src="${ROOT}stweb-data/loading-ui.js" defer></script><script src="${ROOT}stweb-data/simple-ui.js" defer></script>`;
     return new Response(html.replace(/<base href="\/">/i, `<base href="${ROOT}">${map}${guard}${extras}`), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 }
 
@@ -975,9 +1014,16 @@ self.addEventListener('fetch', event => {
     }
     if (path === '/thumbnail') {
         const type = url.searchParams.get('type'), file = url.searchParams.get('file') || '';
-        if (type === 'avatar') return respond(avatarResponse(file));
+        if (type === 'avatar') return respond(avatarResponse(file, true));
         const dir = type === 'persona' ? 'User Avatars/' : 'backgrounds/';
-        return respond(get('files', dir + file).then(blob => blob ? new Response(blob) : fetch(staticUrl(dir + encodePath(file)))));
+        return respond(get('files', dir + file).then(async blob => {
+            if (!blob) {
+                const shipped = await fetch(staticUrl(dir + encodePath(file)));
+                if (!shipped.ok || !(shipped.headers.get('Content-Type') || '').startsWith('image/')) return shipped;
+                blob = await shipped.blob();
+            }
+            return thumbnail(type === 'persona' ? 'persona' : 'bg', file, blob);
+        }));
     }
     if (path.startsWith('/characters/') && !path.slice(12).includes('/')) return respond(avatarResponse(decodeURIComponent(path.slice(12))));
     if (path.startsWith('/User%20Avatars/')) { const file = decodeURIComponent(path.slice(16)); return respond(get('files', 'User Avatars/' + file).then(blob => blob ? new Response(blob) : passthrough())); }
