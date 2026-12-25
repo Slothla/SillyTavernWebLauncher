@@ -15,7 +15,7 @@
     let simple = stored() !== '0', view = 'home', ready = false, root = null, bar = null, hintBox = null;
     // SillyTavern's context is a snapshot (the open character and chat are plain values in it), so ask for a new one on every use.
     const ctx = new Proxy({}, { get: (_, key) => window.SillyTavern.getContext()[key] });
-    let recent = [], sync = null, hint = null, page = null, menuFor = null, cardFilter = '', modelFilter = '', modelOpen = false, connecting = 0, connectNote = '';
+    let recent = [], sync = null, options = {}, hint = null, page = null, menuFor = null, cardFilter = '', modelFilter = '', modelOpen = false, connecting = 0, connectNote = '';
     const form = { source: '', key: '', url: '', model: '' };
     const chosen = () => { const now = ctx.chatCompletionSettings?.chat_completion_source; return form.source || (SOURCES.some(s => s[0] === now) ? now : 'openrouter'); };
 
@@ -68,7 +68,8 @@ html.stweb-simple.stweb-home #stweb-simple { display: block; }
 #stweb-simple .sts-who span { max-width: 100%; }
 #stweb-simple .sts-add { width: 56px; height: 56px; border-radius: 50%; border: 1px dashed #f0962e; color: #f0962e; display: inline-flex; align-items: center; justify-content: center; font-size: 24px; line-height: 1; }
 #stweb-simple .sts-set { background: #202024; border: 1px solid #34343a; border-radius: 12px; padding: 0 12px; }
-#stweb-simple .sts-set > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; border-bottom: 1px solid #34343a; }
+#stweb-simple .sts-set > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 6px 0; border-bottom: 1px solid #34343a; }
+#stweb-simple .sts-set .sts-switch { flex: 0 0 auto; }
 #stweb-simple .sts-set > div:last-child { border-bottom: 0; }
 #stweb-simple .sts-set select { height: 40px; max-width: 60%; border: 1px solid #45454c; border-radius: 8px; }
 #stweb-simple select.sts-input, #stweb-simple .sts-set select { appearance: none; -webkit-appearance: none; padding: 0 34px 0 12px; background: #141417 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5 11 1.5' fill='none' stroke='%23c9c8c1' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 12px center; cursor: pointer; }
@@ -147,6 +148,17 @@ html.stweb-simple:not(.stweb-home) #stweb-simple-bar { display: flex; }
     }
     async function loadSync() {
         try { sync = await (await fetch('stweb-data/sync/status')).json(); } catch { sync = null; }
+        try { const res = await fetch('stweb-data/options'); options = res.ok ? await res.json() : {}; } catch { options = {}; }
+    }
+    // Kept by the service worker for this device. It decides what the card list is given, so it takes effect at the next page load.
+    async function setOption(name, value) {
+        try {
+            const res = await fetch('stweb-data/options', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ [name]: value }) });
+            if (!res.ok) throw new Error(String(res.status));
+            options[name] = value;
+            window.toastr?.info('点这里刷新页面后生效。', '已保存', { timeOut: 8000, onclick: () => location.reload() });
+        } catch { toast('error', '没保存上。'); }
+        render();
     }
     async function loadChats(avatar, query = '') {
         try { const res = await post('/api/chats/search', { query, avatar_url: avatar }); return res.ok ? await res.json() : []; } catch { return []; }
@@ -338,7 +350,8 @@ html.stweb-simple:not(.stweb-home) #stweb-simple-bar { display: flex; }
             <div><span>回复长度上限</span><select data-set="limit" aria-label="回复长度上限">${limits.map(n => `<option value="${n}" ${n === limit ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
             <div><span>思考强度</span><select data-set="effort" aria-label="思考强度">${Object.entries(EFFORT).map(([id, name]) => `<option value="${id}" ${id === effort ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
             <div><span>边生成边显示</span><button type="button" class="sts-switch" role="switch" aria-checked="${s.stream_openai ? 'true' : 'false'}" aria-label="边生成边显示" data-set="stream"><i></i></button></div>
-        </div><p class="sts-small sts-muted">预设、世界书、正则、扩展设置都还在，点右上角的“完整界面”就是原版酒馆，随时能切回来。</p></section>`;
+            ${'lazyCards' in options ? `<div><span>卡的内容用到再加载<br><span class="sts-small sts-muted">卡多、卡重时省内存，打开更快</span></span><button type="button" class="sts-switch" role="switch" aria-checked="${options.lazyCards ? 'true' : 'false'}" aria-label="卡的内容用到再加载" data-set="lazy"><i></i></button></div>` : ''}
+        </div>${options.lazyCards ? '<p class="sts-small sts-muted">开着“用到再加载”时，没打开的角色只有名字和头像在内存里。个别扩展要读没打开的角色的内容会读不到，遇到就关掉它。</p>' : ''}<p class="sts-small sts-muted">预设、世界书、正则、扩展设置都还在，点右上角的“完整界面”就是原版酒馆，随时能切回来。</p></section>`;
     }
     function header(back) {
         return `<div class="sts-row">${back ? '<button type="button" class="sts-btn" data-act="home">‹ 首页</button><span class="sts-grow"></span>' : '<b style="font-size:17px">酒馆</b><span class="sts-pill">简单模式</span><span class="sts-grow"></span>'}
@@ -437,9 +450,10 @@ html.stweb-simple:not(.stweb-home) #stweb-simple-bar { display: flex; }
     async function onClick(event) {
         const hintButton = event.target.closest?.('[data-hint]');
         if (hintButton) return fixHint(hintButton.dataset.hint === 'fix' ? 'fix' : 'dismiss');
-        const el = event.target.closest?.('[data-act], [data-set="stream"]');
+        const el = event.target.closest?.('[data-act], [data-set="stream"], [data-set="lazy"]');
         if (!el) return;
         if (el.dataset.set === 'stream') { setControl('stream_toggle', !settings().stream_openai, 'change'); render(); return; }
+        if (el.dataset.set === 'lazy') return setOption('lazyCards', !options.lazyCards);
         const act = el.dataset.act, avatar = el.dataset.avatar || page?.avatar, file = el.dataset.file;
         if (act === 'full') return setSimple(false);
         if (act === 'home') return go('home');

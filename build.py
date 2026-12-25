@@ -86,6 +86,7 @@ def main():
     ap.add_argument('--port', type=int, default=8011)
     ap.add_argument('--chrome', default=shutil.which('google-chrome') or shutil.which('chromium') or 'chromium')
     ap.add_argument('--extension', action='append', default=[], help='folder of a SillyTavern UI extension to pre-install (repeatable)')
+    ap.add_argument('--lazy-cards', action='store_true', help='make "load a card\'s content when it is opened" the default for visitors who have not chosen')
     ap.add_argument('--cloudflare-name', default='sillytavernweblauncher', help='project name written to wrangler.jsonc')
     args = ap.parse_args()
     st, out = Path(args.st).resolve(), Path(args.out).resolve()
@@ -104,6 +105,7 @@ def main():
     shutil.copy(HERE / 'src/simple-ui.js', data / 'simple-ui.js')
     shutil.copy(HERE / 'src/worker.mjs', out / 'stweb-worker.mjs')
     (data / 'fixtures.json').write_text(json.dumps(fixtures, ensure_ascii=False), encoding='utf-8')
+    (data / 'defaults.json').write_text(json.dumps({'lazyCards': bool(args.lazy_cards)}), encoding='utf-8')
     content = st / 'default/content'
     shutil.copytree(content / 'backgrounds', out / 'backgrounds')
     (out / 'User Avatars').mkdir()
