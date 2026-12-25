@@ -3,7 +3,7 @@
  * and sends model requests straight from the browser. Proof of concept. AGPL-3.0, like SillyTavern.
  */
 'use strict';
-const STWEB_VERSION = '0.5.0';
+const STWEB_VERSION = '0.6.0';
 const ROOT = new URL('./', self.location).pathname;          // deployment root, normally "/"
 const unhandled = [];                                         // /api paths we answered with a stub
 let fixturesPromise = null;
@@ -44,8 +44,8 @@ function merge(target, patch) {                                // lodash-style d
 let dbPromise = null;
 function db() {
     dbPromise ??= new Promise((resolve, reject) => {
-        const open = indexedDB.open('stweb', 2);                  // 2 added "sync": what the cloud knows about each item
-        open.onupgradeneeded = () => { for (const name of ['kv', 'characters', 'chats', 'worlds', 'files', 'sync']) if (!open.result.objectStoreNames.contains(name)) open.result.createObjectStore(name); };
+        const open = indexedDB.open('stweb', 3);                  // 2 added "sync" (what the cloud knows about each item), 3 added "meta" (summaries for lists)
+        open.onupgradeneeded = () => { for (const name of ['kv', 'characters', 'chats', 'worlds', 'files', 'sync', 'meta']) if (!open.result.objectStoreNames.contains(name)) open.result.createObjectStore(name); };
         open.onsuccess = () => { open.result.onversionchange = () => { open.result.close(); dbPromise = null; }; resolve(open.result); };
         open.onerror = () => reject(open.error);
     });
@@ -61,8 +61,64 @@ async function tx(store, mode, run) {
     });
 }
 const get = (store, key) => tx(store, 'readonly', s => s.get(key));
-const rawPut = (store, key, value) => tx(store, 'readwrite', s => s.put(value, key));
-const rawDel = (store, key) => tx(store, 'readwrite', s => s.delete(key));
+// ---------- summaries for lists ----------
+// The card list, the recent chats and a character's chat list need a line or two about every card and chat. Reading the
+// cards and chats themselves for that costs more with everything a person has ever saved, so every write of a card or a
+// chat also leaves a small summary in "meta" (in the same transaction), and the lists read only those.
+const SUMMED = new Set(['chats', 'characters']);
+function summary(store, value) {
+    if (store === 'chats') {
+        const lines = value?.lines || [], last = lines.at(-1) || {}, mes = last.mes === undefined ? undefined : String(last.mes);
+        return { size: JSON.stringify(lines).length, items: Math.max(0, lines.length - 1), mes: mes !== undefined && mes.length > 4000 ? mes.slice(0, 3000) + '…' : mes,
+            tail: mes === undefined ? '' : mes.length > 400 ? '...' + mes.slice(-400) : mes, date: last.send_date, updated: value?.updated || 0, empty: lines.length <= 1 && lines[0]?.mes === undefined };
+    }
+    // For a card: exactly what the server keeps of it when it is asked for a "shallow" list.
+    const card = value?.card || {}, d = card.data || {};
+    return { name: card.name, chat: card.chat, fav: card.fav, create_date: card.create_date, tags: card.tags, added: value?.added,
+        data: { name: d.name ?? '', character_version: d.character_version ?? '', creator: d.creator ?? '', creator_notes: d.creator_notes ?? '', tags: d.tags ?? [], extensions: { fav: d.extensions?.fav ?? false, world: d.extensions?.world ?? '' } },
+        data_size: [card.description, card.personality, card.scenario, card.first_mes, card.mes_example].join('').length };
+}
+async function write(store, key, value, gone) {
+    const d = await db(), summed = SUMMED.has(store);
+    return new Promise((resolve, reject) => {
+        const t = d.transaction(summed ? [store, 'meta'] : store, 'readwrite');
+        if (gone) t.objectStore(store).delete(key); else t.objectStore(store).put(value, key);
+        if (summed && gone) t.objectStore('meta').delete(store + '/' + key);
+        else if (summed) t.objectStore('meta').put(summary(store, value), store + '/' + key);
+        t.oncomplete = () => resolve(key); t.onerror = () => reject(t.error); t.onabort = () => reject(t.error);
+    });
+}
+const rawPut = (store, key, value) => write(store, key, value, false);
+const rawDel = (store, key) => write(store, key, undefined, true);
+// Entries (or only keys) whose key starts with the given text.
+const span = prefix => IDBKeyRange.bound(prefix, prefix + '\uffff');
+const keysUnder = (store, prefix) => tx(store, 'readonly', s => s.getAllKeys(span(prefix)));
+async function under(store, prefix) {
+    const d = await db();
+    return new Promise((resolve, reject) => {
+        const out = [], t = d.transaction(store, 'readonly');
+        t.objectStore(store).openCursor(span(prefix)).onsuccess = e => { const c = e.target.result; if (c) { out.push([c.key, c.value]); c.continue(); } };
+        t.oncomplete = () => resolve(out); t.onerror = () => reject(t.error);
+    });
+}
+// Data saved before summaries existed has none, and a store can be emptied by hand. When the numbers do not add up,
+// make all summaries again, holding one card or chat in memory at a time.
+let summing = null;
+async function summaries() {
+    const count = store => tx(store, 'readonly', s => s.count());
+    const [chats, cards, have] = await Promise.all([count('chats'), count('characters'), count('meta')]);
+    if (have === chats + cards) return;
+    summing ??= (async () => {
+        const d = await db();
+        await new Promise((resolve, reject) => {
+            const t = d.transaction(['chats', 'characters', 'meta'], 'readwrite'), meta = t.objectStore('meta');
+            meta.clear();
+            for (const store of SUMMED) t.objectStore(store).openCursor().onsuccess = e => { const c = e.target.result; if (c) { meta.put(summary(store, c.value), store + '/' + c.key); c.continue(); } };
+            t.oncomplete = () => resolve(); t.onerror = () => reject(t.error); t.onabort = () => reject(t.error);
+        });
+    })().finally(() => { summing = null; });
+    return summing;
+}
 // Everything SillyTavern saves or deletes goes through these two, which also note the change for cloud sync.
 const put = async (store, key, value) => { const result = await rawPut(store, key, value); await touched(store, key, false); return result; };
 const del = async (store, key) => { const result = await rawDel(store, key); await touched(store, key, true); return result; };
@@ -76,6 +132,15 @@ async function entries(store) {
     });
 }
 const kv = { get: (k, fallback) => get('kv', k).then(v => v === undefined ? fallback : v), set: (k, v) => put('kv', k, v) };
+// Choices made on this device (never synced). Where none was made, the site's own default from stweb-data/defaults.json counts.
+const OPTIONS = ['lazyCards'];
+let siteDefaults = null;
+async function option(name) {
+    const own = await get('kv', 'opt:' + name);
+    if (own !== undefined) return own;
+    siteDefaults ??= fetch(staticUrl('stweb-data/defaults.json')).then(r => r.ok ? r.json() : {}).catch(() => ({}));
+    return (await siteDefaults)?.[name] ?? false;
+}
 
 // ---------- cloud sync ----------
 // On the Cloudflare deployment the site comes with a small storage service at ROOT/cloud/ (src/worker.mjs), behind
@@ -510,19 +575,36 @@ function toStoredCard(input) {
         chat: `${d.name} - ${humanizedDateTime()}`, create_date: new Date().toISOString() };
 }
 const folderOf = avatar => String(avatar || '').replace(/\.png$/i, '');
-async function chatRows(avatar) {
-    const prefix = folderOf(avatar) + '/';
-    return (await entries('chats')).filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ file: key.slice(prefix.length), ...value }));
+const kilobytes = size => (size / 1024).toFixed(2) + 'kb';
+// The summaries of one character's chats, or of all chats: [{ file, avatar, key (in "chats"), m (the summary) }].
+async function chatList(avatar) {
+    await summaries();
+    const prefix = 'chats/' + (avatar === undefined ? '' : folderOf(avatar) + '/');
+    return (await under('meta', prefix)).map(([key, m]) => { const rest = key.slice(6), slash = rest.indexOf('/'); return { file: rest.slice(slash + 1), avatar: rest.slice(0, slash) + '.png', key: rest, m }; });
 }
-function chatInfo(row) {
-    const lines = row.lines || [], last = lines.at(-1) || {}, size = JSON.stringify(lines).length;
-    return { file_name: row.file + '.jsonl', file_size: (size / 1024).toFixed(2) + 'kb', chat_items: Math.max(0, lines.length - 1), mes: last.mes ?? '[The chat is empty]', last_mes: last.send_date ?? row.updated };
+const chatInfo = row => ({ file_name: row.file + '.jsonl', file_size: kilobytes(row.m.size), chat_items: row.m.items, mes: row.m.mes ?? '[The chat is empty]', last_mes: row.m.date ?? row.m.updated });
+// How much each character has chatted and when last: one pass over the summaries for the whole card list.
+async function chatTotals(avatar) {
+    const totals = new Map();
+    for (const row of await chatList(avatar)) { const t = totals.get(row.avatar) || { size: 0, last: 0 }; t.size += row.m.size; t.last = Math.max(t.last, row.m.updated || 0); totals.set(row.avatar, t); }
+    return totals;
 }
-async function charObject(avatar, record) {
-    const rows = await chatRows(avatar), card = record.card;
-    return { ...card, avatar, json_data: JSON.stringify(card), date_added: record.added, create_date: card.create_date,
-        chat_size: rows.reduce((n, r) => n + JSON.stringify(r.lines || []).length, 0), date_last_chat: rows.reduce((n, r) => Math.max(n, r.updated || 0), 0),
+async function charObject(avatar, record, totals) {
+    const card = record.card, t = (totals || await chatTotals(avatar)).get(avatar) || { size: 0, last: 0 };
+    return { ...card, avatar, json_data: JSON.stringify(card), date_added: record.added, create_date: card.create_date, chat_size: t.size, date_last_chat: t.last,
         data_size: [card.description, card.personality, card.scenario, card.first_mes, card.mes_example].join('').length };
+}
+// The card list. Normally every card comes whole, as SillyTavern expects by default. With "lazyCards" on, each card comes as
+// the server's "shallow" form (name, picture, tags, dates) and SillyTavern asks for the whole card when it is opened.
+async function cardList() {
+    await seed();
+    const totals = await chatTotals(), out = [];
+    if (!await option('lazyCards')) { for (const [avatar, record] of await entries('characters')) out.push(await charObject(avatar, record, totals)); return out; }
+    for (const [key, m] of await under('meta', 'characters/')) {
+        const avatar = key.slice(11), t = totals.get(avatar) || { size: 0, last: 0 };
+        out.push({ shallow: true, name: m.name, avatar, chat: m.chat, fav: m.fav, date_added: m.added, create_date: m.create_date, date_last_chat: t.last, chat_size: t.size, data_size: m.data_size, tags: m.tags, data: m.data });
+    }
+    return out;
 }
 async function seed() {
     if (await kv.get('seeded')) return;
@@ -779,7 +861,7 @@ const routes = {
     'POST /api/secrets/rename': async req => { const b = await body(req), all = await kv.get('secrets', {}); const hit = (all[b.key] || []).find(s => s.id === b.id); if (hit) hit.label = b.label; await kv.set('secrets', all); return new Response(null, { status: 204 }); },
     'POST /api/secrets/view': async () => json({}, 403),
 
-    'POST /api/characters/all': async () => { await seed(); const out = []; for (const [avatar, record] of await entries('characters')) out.push(await charObject(avatar, record)); return json(out); },
+    'POST /api/characters/all': async () => json(await cardList()),
     'POST /api/characters/get': async req => { const b = await body(req), record = await get('characters', b.avatar_url); return record ? json(await charObject(b.avatar_url, record)) : json({}, 404); },
     'POST /api/characters/import': async req => {
         const form = await req.formData(), file = form.get('avatar'), type = String(form.get('file_type') || '').toLowerCase();
@@ -812,8 +894,8 @@ const routes = {
     },
     'POST /api/characters/edit-attribute': async req => { const b = await body(req), record = await get('characters', b.avatar_url); if (!record) return text('', 404); record.card[b.field] = b.value; if (b.field in record.card.data) record.card.data[b.field] = b.value; await put('characters', b.avatar_url, record); return text('OK'); },
     'POST /api/characters/merge-attributes': async req => { const b = await body(req), avatar = b.avatar, record = await get('characters', avatar); if (!record) return text('', 404); const patch = { ...b }; delete patch.avatar; merge(record.card, patch); await put('characters', avatar, record); return text('OK'); },
-    'POST /api/characters/delete': async req => { const b = await body(req); await del('characters', b.avatar_url); if (b.delete_chats) for (const row of await chatRows(b.avatar_url)) await del('chats', folderOf(b.avatar_url) + '/' + row.file); return text('OK'); },
-    'POST /api/characters/chats': async req => { const b = await body(req), rows = await chatRows(b.avatar_url); return json(rows.length ? rows.map(chatInfo) : { error: true }); },
+    'POST /api/characters/delete': async req => { const b = await body(req); await del('characters', b.avatar_url); if (b.delete_chats) for (const key of await keysUnder('chats', folderOf(b.avatar_url) + '/')) await del('chats', key); return text('OK'); },
+    'POST /api/characters/chats': async req => { const b = await body(req), rows = await chatList(b.avatar_url); return json(rows.length ? rows.map(chatInfo) : { error: true }); },
     'POST /api/characters/export': async req => {
         const b = await body(req), record = await get('characters', b.avatar_url);
         if (!record) return text('', 404);
@@ -822,7 +904,12 @@ const routes = {
         return new Response(writeCardToPng(new Uint8Array(await source.arrayBuffer()), record.card), { headers: { 'Content-Type': 'image/png' } });
     },
 
-    'POST /api/chats/get': async req => { const b = await body(req), row = await get('chats', folderOf(b.avatar_url) + '/' + b.file_name); return json(row ? row.lines : {}); },
+    'POST /api/chats/get': async req => {
+        const b = await body(req), key = folderOf(b.avatar_url) + '/' + b.file_name, row = await get('chats', key);
+        // A chat is opened far less often than lists are drawn, so this is the place to notice a summary that fell behind.
+        if (row && (await get('meta', 'chats/' + key))?.updated !== (row.updated || 0)) await rawPut('chats', key, row);
+        return json(row ? row.lines : {});
+    },
     'POST /api/chats/save': async req => { const b = await body(req); await put('chats', folderOf(b.avatar_url) + '/' + b.file_name, { lines: b.chat, updated: Date.now() }); return json({ ok: true }); },
     'POST /api/chats/delete': async req => { const b = await body(req); await del('chats', folderOf(b.avatar_url) + '/' + String(b.chatfile).replace(/\.jsonl$/, '')); return json({ ok: true }); },
     'POST /api/chats/rename': async req => {
@@ -831,8 +918,8 @@ const routes = {
         await put('chats', to, row); await del('chats', from); return json({ ok: true, sanitizedFileName: String(b.renamed_file).replace(/\.jsonl$/, '') });
     },
     'POST /api/chats/recent': async req => {
-        const b = await body(req), out = [];
-        for (const [key, value] of await entries('chats')) { const slash = key.indexOf('/'), avatar = key.slice(0, slash) + '.png'; if (await get('characters', avatar)) out.push({ ...chatInfo({ file: key.slice(slash + 1), ...value }), avatar, _updated: value.updated || 0 }); }
+        const b = await body(req), cards = new Set(await keys('characters'));
+        const out = (await chatList()).filter(row => cards.has(row.avatar)).map(row => ({ ...chatInfo(row), avatar: row.avatar, _updated: row.m.updated || 0 }));
         return json(out.sort((x, y) => y._updated - x._updated).slice(0, Number(b.max) || 15));
     },
     // "Manage chat files" gets its list here, with or without search words. The words may be spread over several
@@ -840,29 +927,27 @@ const routes = {
     'POST /api/chats/search': async req => {
         const b = await body(req), words = String(b.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean), out = [];
         if (b.group_id) return json([]);
-        let rows;
-        if (b.all) {
-            rows = (await entries('chats')).map(([key, value]) => ({ file: key.slice(key.indexOf('/') + 1), avatar: key.slice(0, key.indexOf('/')) + '.png', ...value }));
-            rows.sort((x, y) => (y.updated || 0) - (x.updated || 0));
-        } else rows = await chatRows(b.avatar_url);
-        const limit = Number(b.max) > 0 ? Number(b.max) : Infinity, tail = t => t.length > 400 ? '...' + t.slice(-400) : t;
+        const rows = await chatList(b.all ? undefined : b.avatar_url);
+        if (b.all) rows.sort((x, y) => (y.m.updated || 0) - (x.m.updated || 0));
+        const limit = Number(b.max) > 0 ? Number(b.max) : Infinity;
         for (const row of rows) {
             if (out.length >= limit) break;
-            const info = chatInfo(row), messages = (row.lines || []).slice(1);
-            let missing = words, hit;
-            for (const m of words.length ? messages : []) {
-                const mes = String(m?.mes || ''), low = mes.toLowerCase();
-                missing = missing.filter(w => !low.includes(w));
-                if (!missing.length) { hit = mes; break; }
-            }
-            if (words.length && hit === undefined && !words.every(w => row.file.toLowerCase().includes(w))) continue;
             let excerpt;
-            if (hit !== undefined) {
-                const low = hit.toLowerCase(), at = words.map(w => low.indexOf(w)).filter(i => i >= 0), start = Math.max(0, Math.min(...at, hit.length) - 100);
-                excerpt = (start > 0 ? '...' : '') + hit.slice(start, start + 400) + (start + 400 < hit.length ? '...' : '');
+            if (words.length) {
+                let missing = words, hit;
+                for (const m of ((await get('chats', row.key))?.lines || []).slice(1)) {
+                    const mes = String(m?.mes || ''), low = mes.toLowerCase();
+                    missing = missing.filter(w => !low.includes(w));
+                    if (!missing.length) { hit = mes; break; }
+                }
+                if (hit === undefined && !words.every(w => row.file.toLowerCase().includes(w))) continue;
+                if (hit !== undefined) {
+                    const low = hit.toLowerCase(), at = words.map(w => low.indexOf(w)).filter(i => i >= 0), start = Math.max(0, Math.min(...at, hit.length) - 100);
+                    excerpt = (start > 0 ? '...' : '') + hit.slice(start, start + 400) + (start + 400 < hit.length ? '...' : '');
+                }
             }
-            out.push({ file_name: row.file, file_size: info.file_size, message_count: info.chat_items, is_empty: (row.lines || []).length <= 1 && (row.lines?.[0]?.mes === undefined),
-                last_mes: info.last_mes, preview_message: tail(String(info.mes || '')), match_message: excerpt, avatar: row.avatar });
+            out.push({ file_name: row.file, file_size: kilobytes(row.m.size), message_count: row.m.items, is_empty: row.m.empty, last_mes: row.m.date ?? row.m.updated,
+                preview_message: row.m.mes === undefined ? '[The chat is empty]' : row.m.tail, match_message: excerpt, avatar: b.all ? row.avatar : undefined });
         }
         return json(out);
     },
@@ -941,6 +1026,8 @@ const routes = {
         if (!LOCAL) return text('', 404);
         const b = await body(req), map = await kv.get('devSourceUrls', {}); map[b.source] = b.url; await kv.set('devSourceUrls', map); return json({ ok: true });
     },
+    'GET /stweb-data/options': async () => json(Object.fromEntries(await Promise.all(OPTIONS.map(async name => [name, !!await option(name)])))),
+    'POST /stweb-data/options': async req => { const b = await body(req); for (const name of OPTIONS) if (typeof b[name] === 'boolean') await kv.set('opt:' + name, b[name]); return json({ ok: true }); },
     'GET /stweb-data/sync/status': async () => json(await syncStatus()),
     'POST /stweb-data/sync/tick': async req => { await syncCycle({ list: (await body(req)).list !== false }); return json(await syncStatus()); },
     'POST /stweb-data/sync/skip': async () => { releaseGate?.(); return json({ ok: true }); },
@@ -1007,7 +1094,7 @@ self.addEventListener('fetch', event => {
         return;
     }
     if (path === '/stweb-data/unhandled') return respond(Promise.resolve(json(unhandled)));
-    if (path === '/csrf-token' || path === '/version' || path.startsWith('/api/') || path === '/stweb-data/dev-source' || path.startsWith('/stweb-data/sync/')) {
+    if (path === '/csrf-token' || path === '/version' || path.startsWith('/api/') || path === '/stweb-data/dev-source' || path === '/stweb-data/options' || path.startsWith('/stweb-data/sync/')) {
         const answer = api(request, path, url.search);
         event.waitUntil(afterRequest(answer));
         return respond(answer);

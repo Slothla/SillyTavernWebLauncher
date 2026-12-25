@@ -29,6 +29,7 @@ class H(BaseHTTPRequestHandler):
         if thought and limit < 2000:
             reply = ''
         LOG[-1]['limit'] = limit
+        LOG[-1]['card'] = '灯塔看守人' in text      # the test card's description made it into the prompt
         if req.get('stream'):
             self.send_response(200); self.cors(); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
             for i in range(0, len(thought), 40):
